@@ -21,7 +21,7 @@ import matplotlib.pyplot as plt
 from scipy.signal import find_peaks
 
 
-RESISTENCIA = 1000.0  # ohmios, resistencia en serie con el piezoeléctrico
+RESISTENCIA = 1000.0  # resistencia en serie con el piezoeléctrico
 
 
 def calcular_impedancia(vpp_gen, vpp_med, resistencia):
@@ -89,7 +89,7 @@ def procesar_datos(carpeta: str):
     if not archivos_csv:
         raise FileNotFoundError(f"No se encontraron CSV dentro de: {carpeta}")
 
-    valores_por_frecuencia = {}  # frecuencia_kHz -> {"impedancia": [...], "desfase": [...]}
+    valores_por_frecuencia = {} 
 
     for ruta_csv in archivos_csv:
         with open(ruta_csv, "r", encoding="utf-8") as f:
@@ -173,7 +173,7 @@ def grafica(frecuencias, imp_media, imp_std, desfase_media, desfase_std, nombre_
     # Línea horizontal en 0°
     ax_desfase.axhline(0, color="gray", linestyle="-", linewidth=0.8, zorder=1)
 
-    plt.title(f"Impedancia y desfase (promedio ± desv. estándar) - {nombre_base}")
+    plt.title(f"Impedancia y desfase (promedio ± desv. estándar) - Caracterización de Transductor: Derecho")
 
     # --- Valles ---
     valles_imp = encontrar_valles(imp_media, frecuencias)
