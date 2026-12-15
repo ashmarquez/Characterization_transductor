@@ -242,6 +242,41 @@ def parse_bloque(raw: bytes) -> bytes:
     return datos
 
 
+def procesos_usando(ruta: str):
+    """[(pid, comando)] de OTROS procesos que tienen abierto el dispositivo `ruta`.
+
+    Dos programas hablando con el mismo osciloscopio se mezclan las respuestas (la GUI del scanner
+    tank, por ejemplo, lo consulta continuamente con su vista en vivo) y las consultas fallan.
+    """
+    usando = {}
+    for enlace in glob.glob('/proc/[0-9]*/fd/*'):
+        try:
+            if os.readlink(enlace) != ruta:
+                continue
+            pid = int(enlace.split('/')[2])
+            if pid == os.getpid() or pid in usando:
+                continue
+            with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                usando[pid] = f.read().replace(b'\0', b' ').decode(errors='ignore').strip()
+        except OSError:
+            continue
+    return sorted(usando.items())
+
+
+def equipos_libres() -> bool:
+    """Avisa y devuelve False si otro programa tiene abierto el osciloscopio o el generador."""
+    libres = True
+    for ruta in sorted(glob.glob('/dev/usbtmc*')):
+        for pid, cmd in procesos_usando(ruta):
+            if libres:
+                print("\n❌ Otro programa está usando los equipos; los dos se mezclarían las respuestas:")
+            libres = False
+            print(f"   {ruta}: PID {pid}  {cmd[:90]}")
+    if not libres:
+        print("   Ciérralo (o desconecta el hardware en él) y vuelve a ejecutar este script.\n")
+    return libres
+
+
 def buscar_usbtmc(texto_idn: str):
     """Ruta /dev/usbtmcX cuyo *IDN? contiene `texto_idn` (el orden usbtmc0/1 cambia entre sesiones)."""
     for ruta in sorted(glob.glob('/dev/usbtmc*')):
@@ -482,6 +517,8 @@ if __name__ == "__main__":
         scope = ScopeSim(gen)
         SEGUNDOS_ESTABILIZACION = 0
     else:
+        if not equipos_libres():
+            sys.exit(1)
         if PUERTO_OSCILOSCOPIO == "auto":
             PUERTO_OSCILOSCOPIO = buscar_usbtmc("TBS") or "/dev/usbtmc0"
         if PUERTO_GENERADOR == "auto":
