@@ -3,40 +3,48 @@ Barrido acústico de un elemento piezoeléctrico individual
 =========================================================
 Igual que caracterizacion_piezo.py (mismo flujo, mismo generador, mismos
 parámetros de barrido), pero en lugar de medir la impedancia eléctrica mide la
-señal ACÚSTICA recibida por un hidrófono y guarda la FORMA DE ONDA COMPLETA
-en cada frecuencia, como hace scanner_tank_control (CURVe? binario, ventana
-centrada en la pantalla, escalado en voltios, .npz).
+señal ACÚSTICA y guarda la FORMA DE ONDA COMPLETA en cada frecuencia, como hace
+scanner_tank_control (CURVe? binario, ventana centrada en la pantalla,
+escalado en voltios, .npz).
 
 Conexión:
-    - Generador AFG1022  -> elemento bajo prueba (emite)
-    - Osciloscopio CH1   -> salida del generador (referencia / trigger)
-    - Osciloscopio CH2   -> hidrófono (señal acústica)
+    - Generador AFG1022  -> elemento que emite (el generador va en modo burst)
+    - Osciloscopio CH1   -> señal ACÚSTICA (elemento receptor)
+    - Osciloscopio CH2   -> señal del GENERADOR de funciones (referencia / trigger)
+
+El CH1 empieza con el ruido eléctrico (el burst del generador, idéntico al CH2)
+y después llega la señal acústica. Para medirla, graficar_barrido_acustico.py
+mide cuánto dura el burst en el CH2, descarta ese mismo tramo del CH1 y da el
+Vpp de lo que queda.
 
 Flujo:
     1. Se pide el identificador del elemento
-    2. Prechequeo de ambos equipos
+    2. Prechequeo de ambos equipos (incluye una captura de prueba)
     3. Se recorre la frecuencia (por defecto 100-600 kHz, paso 1 kHz); en cada
-       paso se espera, se hace UNA adquisición y se transfieren los canales
+       paso se espera, se hace UNA adquisición y se transfieren los dos canales
     4. Se guardan:
          barrido_acustico_<id>_<fecha>_waveforms.npz   formas de onda completas
-         barrido_acustico_<id>_<fecha>.csv             frecuencia, Vpp CH1, Vpp CH2
-         barrido_acustico_<id>_<fecha>.png             Vpp del hidrófono vs frecuencia
+         barrido_acustico_<id>_<fecha>.csv             tabla: frecuencia, Vpp acústico (CH1), Vpp generador (CH2), ...
+         graficas/barrido_acustico_<id>_<fecha>.png    gráfica acústica (como la eléctrica)
+         graficas/..._onda.png                         una onda con el tramo eléctrico/acústico marcado
     5. Se pregunta si repetir, evaluar otro elemento o salir
 
 Contenido del .npz (mismo criterio que el scanner tank):
     freq_kHz   (N,)      frecuencia de cada punto
     time       (M,)      eje de tiempos en s (igual para todos los puntos)
-    ch1, ch2   (N, M)    tensión en V, float32 (solo los canales guardados)
+    ch1, ch2   (N, M)    tensión en V, float32
     saturado   (N,)      True si algún canal tocó el fondo de escala del ADC
     meta       JSON      ajustes del osciloscopio y del barrido
 
 IMPORTANTE: durante el barrido NO se debe tocar la escala vertical, la base de
 tiempos ni el trigger del osciloscopio: el escalado se lee una sola vez al
-empezar. Si se cambia, las tensiones guardadas serían erróneas.
+empezar. La ventana transferida (PUNTOS) debe abarcar el burst eléctrico Y la
+llegada acústica completa: el prechequeo imprime cuántos µs cubre.
 
 Uso:
     python barrido_acustico.py           # con equipos
     python barrido_acustico.py --sim     # simulador, sin equipos
+    python graficar_barrido_acustico.py  # recalcular tabla/gráficas de un .npz
 """
 
 import csv
@@ -51,6 +59,7 @@ from datetime import datetime
 import numpy as np
 
 from caracterizacion_piezo import TektronixScope, AFG1022, solicitar_identificador_piezo
+from graficar_barrido_acustico import procesar_barrido, separar_electrico_acustico
 
 
 # ============================================================
@@ -59,7 +68,7 @@ from caracterizacion_piezo import TektronixScope, AFG1022, solicitar_identificad
 class ScopeWaveform(TektronixScope):
     """TektronixScope + adquisición de la forma de onda completa."""
 
-    PUNTOS = 5000          # puntos transferidos por canal (como SCAN_POINTS del scanner tank)
+    PUNTOS = 5000          # puntos transferidos por canal (máx. = longitud de registro, 20000 en el TBS1000C)
     SATURACION_ADC = 126   # |valor crudo| >= esto => señal recortada (rango int8: ±127)
 
     def __init__(self, port: str, retardo_consulta: float = 0.2):
@@ -267,11 +276,20 @@ class GeneradorSim:
 
 
 class ScopeSim(ScopeWaveform):
-    """Osciloscopio simulado: CH1 = generador, CH2 = hidrófono con una resonancia en 270 kHz."""
+    """Osciloscopio simulado.
+
+    CH1 = acústico: ruido eléctrico (copia pequeña del burst) y, 70 µs después, la señal acústica,
+          con una resonancia en 270 kHz.   CH2 = generador: burst de 5 ciclos y 10,4 Vpp.
+    """
+    XINCR = 20e-9
+    T0 = -20e-6
+    TOF = 70e-6
+    CICLOS = 5
 
     def __init__(self, gen: GeneradorSim):
         super().__init__("sim")
         self.gen = gen
+        self.PUNTOS = 7000                       # 140 µs
         self.rng = np.random.default_rng(0)
 
     def connect(self):
@@ -281,25 +299,27 @@ class ScopeSim(ScopeWaveform):
 
     def is_channel_active(self, canal): return True
 
-    def _amp_hidrofono(self):
+    def amp_acustica(self):
+        """Vpp acústico real que el simulador pone en CH1."""
         f = self.gen.freq_khz
-        return 0.05 + 0.6 / (1 + ((f - 270) / 25) ** 2)   # Vpp
-
-    def measure_peak_to_peak(self, canal):
-        return 10.4 if canal == 1 else self._amp_hidrofono()
+        return 0.02 + 0.30 / (1 + ((f - 270) / 25) ** 2)
 
     def preparar_captura(self, canales):
         self.escalado = {c: {} for c in canales}
-        self.ventana = {'start': 1, 'n': self.PUNTOS, 'xincr': 8e-9, 'xzero': -20e-6,
-                        'hscale': 4e-6, 'hdelay': 0.0, 'n_registro': 20000}
-        return np.arange(self.PUNTOS) * 8e-9 - 20e-6
+        self.ventana = {'start': 1, 'n': self.PUNTOS, 'xincr': self.XINCR, 'xzero': self.T0,
+                        'hscale': 14e-6, 'hdelay': 0.0, 'n_registro': 20000}
+        return np.arange(self.PUNTOS) * self.XINCR + self.T0
 
     def capturar(self, canales, promedios=1, timeout=None):
-        t = np.arange(self.PUNTOS) * 8e-9 - 20e-6
-        w = 2 * np.pi * self.gen.freq_khz * 1e3
-        volt = {1: (5.2 * np.sin(w * t)).astype(np.float32),
-                2: (self._amp_hidrofono() / 2 * np.sin(w * (t - 30e-6))
-                    + 0.004 * self.rng.standard_normal(t.size)).astype(np.float32)}
+        t = np.arange(self.PUNTOS) * self.XINCR + self.T0
+        f = self.gen.freq_khz * 1e3
+        w = 2 * np.pi * f
+        dur = self.CICLOS / f
+        burst = ((t >= 0) & (t < dur)) * np.sin(w * t)
+        llegada = ((t >= self.TOF) & (t < self.TOF + dur)) * np.sin(w * (t - self.TOF))
+        ruido = lambda s: s * self.rng.standard_normal(t.size)
+        volt = {2: (5.2 * burst + ruido(0.002)).astype(np.float32),
+                1: (0.075 * burst + self.amp_acustica() / 2 * llegada + ruido(0.002)).astype(np.float32)}
         return {c: volt[c] for c in canales}, False
 
     def ajustes(self): return {'idn': 'SIMULADO'}
@@ -308,7 +328,7 @@ class ScopeSim(ScopeWaveform):
 # ============================================================
 #   PRECHEQUEO
 # ============================================================
-def prechequeo(scope, gen, canal_gen: int, canal_hidrofono: int) -> bool:
+def prechequeo(scope, gen, canal_acustico: int, canal_gen: int) -> bool:
     print("\n🔎 Verificando equipos antes de empezar...\n")
     todo_bien = True
 
@@ -322,24 +342,34 @@ def prechequeo(scope, gen, canal_gen: int, canal_hidrofono: int) -> bool:
     print(f"  Frecuencia actual: {gen.get_frequency_hz() / 1000:.3f} kHz")
 
     print("\nOsciloscopio TBS1000C:")
-    for ch in (canal_gen, canal_hidrofono):
+    for ch, nombre in ((canal_acustico, "acústico"), (canal_gen, "generador")):
         activo = scope.is_channel_active(ch)
-        print(f"  CH{ch}: {'✅ activado' if activo else '❌ DESACTIVADO'}")
+        print(f"  CH{ch} ({nombre}): {'✅ activado' if activo else '❌ DESACTIVADO'}")
         todo_bien = todo_bien and activo
 
     if todo_bien:
-        # Captura de prueba: comprueba que hay trigger, señal y que no se satura
+        # Captura de prueba: comprueba que hay trigger, señal, que no se satura y que la ventana sirve
         try:
-            scope.preparar_captura((canal_gen, canal_hidrofono))
-            volt, sat = scope.capturar((canal_gen, canal_hidrofono))
-            for ch, v in volt.items():
-                vpp = float(v.max() - v.min())
-                print(f"  CH{ch}: Vpp = {vpp:.4f} V en {len(v)} puntos")
+            t = scope.preparar_captura((canal_acustico, canal_gen))
+            print(f"  Ventana transferida: {len(t)} puntos, de {t[0] * 1e6:.1f} a {t[-1] * 1e6:.1f} µs "
+                  f"({(t[-1] - t[0]) * 1e6:.1f} µs)")
+            volt, sat = scope.capturar((canal_acustico, canal_gen))
+            for ch, nombre in ((canal_acustico, "acústico"), (canal_gen, "generador")):
+                vpp = float(np.ptp(volt[ch]))
+                print(f"  CH{ch} ({nombre}): Vpp = {vpp:.4f} V")
                 if vpp < 0.005:
                     print(f"  ⚠️  CH{ch} parece no tener señal")
                     todo_bien = False
             if sat:
                 print("  ⚠️  Señal recortada (saturada): sube la escala V/div")
+                todo_bien = False
+            freq_khz = gen.get_frequency_hz() / 1000
+            r = separar_electrico_acustico(t, volt[canal_acustico], volt[canal_gen], freq_khz)
+            if r["valido"]:
+                print(f"  Burst eléctrico: {r['duracion_electrica_us']:.1f} µs -> Vpp acústico "
+                      f"(tras descartarlo) = {r['vpp_acustico'] * 1000:.2f} mV a {freq_khz:.0f} kHz")
+            else:
+                print(f"  ⚠️  No se puede separar el tramo eléctrico: {r['motivo']}")
                 todo_bien = False
         except Exception as e:
             print(f"  ❌ Falló la captura de prueba: {e}")
@@ -353,7 +383,7 @@ def prechequeo(scope, gen, canal_gen: int, canal_hidrofono: int) -> bool:
 # ============================================================
 #   BARRIDO
 # ============================================================
-def barrido_acustico(scope, gen, canal_gen: int, canal_hidrofono: int,
+def barrido_acustico(scope, gen, canal_acustico: int, canal_gen: int,
                      freq_inicio_khz: float, freq_fin_khz: float, paso_khz: float,
                      segundos_estabilizacion: float, promedios: int, canales_guardar):
     """Barre la frecuencia y devuelve (frecuencias, tiempo, {canal: matriz N×M}, saturado, ajustes)."""
@@ -389,9 +419,11 @@ def barrido_acustico(scope, gen, canal_gen: int, canal_hidrofono: int,
             saturado[i] = sat
             hechos = i + 1
 
-            vpp = {c: float(volt[c].max() - volt[c].min()) for c in canales}
-            texto = ", ".join(f"Vpp_CH{c} = {v:.4f} V" for c, v in vpp.items())
-            print(f"[{i + 1}/{total}] {freq:.2f} kHz -> {texto}" + ("  ⚠️ SATURADA" if sat else ""))
+            r = separar_electrico_acustico(tiempo, volt[canal_acustico], volt[canal_gen], freq)
+            ac = f"{r['vpp_acustico'] * 1000:.2f} mV" if r["valido"] else f"no válido ({r['motivo']})"
+            print(f"[{i + 1}/{total}] {freq:.2f} kHz -> Vpp acústico (CH{canal_acustico}) = {ac}, "
+                  f"Vpp generador (CH{canal_gen}) = {r['vpp_generador']:.3f} V"
+                  + ("  ⚠️ SATURADA" if sat else ""))
     except KeyboardInterrupt:
         print(f"\n⏹️  Barrido interrumpido en el punto {hechos}/{total}; se guardan los puntos medidos.")
 
@@ -403,7 +435,7 @@ def barrido_acustico(scope, gen, canal_gen: int, canal_hidrofono: int,
 # ============================================================
 #   GUARDAR
 # ============================================================
-def guardar_resultados(base: str, freqs, tiempo, ondas, saturado, meta: dict, canal_gen, canal_hidrofono):
+def guardar_resultados(base: str, freqs, tiempo, ondas, saturado, meta: dict, canal_acustico, canal_gen):
     if len(freqs) == 0:
         print("No hay datos, no se generan archivos.")
         return
@@ -413,35 +445,11 @@ def guardar_resultados(base: str, freqs, tiempo, ondas, saturado, meta: dict, ca
                         meta=json.dumps(meta), **arrays)
     print(f"💾 {len(freqs)} formas de onda guardadas en: {ruta_npz}")
 
-    # CSV resumen en el mismo formato que la caracterización eléctrica (frecuencia, Vpp, ...)
-    vpp = {c: m.max(axis=1) - m.min(axis=1) for c, m in ondas.items()}
-    ruta_csv = f"{base}.csv"
-    with open(ruta_csv, "w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(["frecuencia_kHz"] + [f"vpp_ch{c}_V" for c in ondas] + ["saturado"])
-        for i, fr in enumerate(freqs):
-            w.writerow([fr] + [round(float(vpp[c][i]), 5) for c in ondas] + [int(saturado[i])])
-    print(f"💾 Resumen guardado en: {ruta_csv}")
-
-    if canal_hidrofono in vpp:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-        fig, ax = plt.subplots(figsize=(10, 6))
-        ax.plot(freqs, vpp[canal_hidrofono] * 1000, color="tab:green")
-        ax.set_xlabel("Frecuencia (kHz)")
-        ax.set_ylabel(f"Vpp hidrófono, CH{canal_hidrofono} (mV)")
-        ax.grid(True, linestyle="--", linewidth=0.5, alpha=0.4)
-        i_max = int(np.argmax(vpp[canal_hidrofono]))
-        ax.axvline(freqs[i_max], color="black", linestyle=":", alpha=0.8)
-        ax.annotate(f"{freqs[i_max]:.1f} kHz", xy=(freqs[i_max], vpp[canal_hidrofono][i_max] * 1000),
-                    xytext=(5, -12), textcoords="offset points", fontsize=8)
-        ax.set_title(f"Barrido acústico - {os.path.basename(base)}")
-        fig.tight_layout()
-        ruta_png = f"{base}.png"
-        fig.savefig(ruta_png, dpi=150)
-        plt.close(fig)
-        print(f"💾 Gráfica guardada en: {ruta_png}")
+    # Tabla por frecuencia (Vpp acústico CH1, Vpp generador CH2, ...) y gráficas
+    if canal_acustico in ondas and canal_gen in ondas:
+        procesar_barrido(freqs, tiempo, ondas[canal_acustico], ondas[canal_gen], saturado, f"{base}.csv")
+    else:
+        print("⚠️  No se guardaron los dos canales: no se puede calcular la tabla acústica.")
 
 
 # ============================================================
@@ -455,15 +463,15 @@ if __name__ == "__main__":
     PUERTO_GENERADOR = "auto"
 
     CANAL_GENERADOR_SALIDA = 1   # canal físico del AFG1022 que excita el elemento
-    CANAL_SCOPE_GEN = 1          # osciloscopio: salida del generador (referencia / trigger)
-    CANAL_SCOPE_HIDROFONO = 2    # osciloscopio: hidrófono
-    CANALES_GUARDAR = (1, 2)     # canales cuya forma de onda se guarda; (2,) = solo hidrófono
+    CANAL_SCOPE_ACUSTICO = 1     # osciloscopio: señal acústica (elemento receptor)
+    CANAL_SCOPE_GEN = 2          # osciloscopio: señal del generador de funciones
+    CANALES_GUARDAR = (1, 2)     # hacen falta los dos para separar el tramo eléctrico del acústico
 
     # Mismo rango que la caracterización eléctrica
     FREQ_INICIO_KHZ = 100
     FREQ_FIN_KHZ = 600
     PASO_KHZ = 1
-    SEGUNDOS_ESTABILIZACION = 0.3   # el hidrófono y el tanque tardan más que el circuito eléctrico
+    SEGUNDOS_ESTABILIZACION = 0.3   # el tanque tarda más en estabilizarse que el circuito eléctrico
     PROMEDIOS = 4                   # promedios hechos por el osciloscopio (1 = sin promediar)
 
     if SIMULAR:
@@ -486,9 +494,9 @@ if __name__ == "__main__":
             if piezo_id is None:
                 piezo_id = solicitar_identificador_piezo()
 
-            if prechequeo(scope, gen, CANAL_SCOPE_GEN, CANAL_SCOPE_HIDROFONO):
+            if prechequeo(scope, gen, CANAL_SCOPE_ACUSTICO, CANAL_SCOPE_GEN):
                 freqs, tiempo, ondas, sat, ajustes = barrido_acustico(
-                    scope, gen, CANAL_SCOPE_GEN, CANAL_SCOPE_HIDROFONO,
+                    scope, gen, CANAL_SCOPE_ACUSTICO, CANAL_SCOPE_GEN,
                     FREQ_INICIO_KHZ, FREQ_FIN_KHZ, PASO_KHZ, SEGUNDOS_ESTABILIZACION,
                     PROMEDIOS, CANALES_GUARDAR,
                 )
@@ -497,14 +505,14 @@ if __name__ == "__main__":
                     "fecha": datetime.now().isoformat(timespec="seconds"),
                     "freq_inicio_kHz": FREQ_INICIO_KHZ, "freq_fin_kHz": FREQ_FIN_KHZ, "paso_kHz": PASO_KHZ,
                     "estabilizacion_s": SEGUNDOS_ESTABILIZACION, "promedios": PROMEDIOS,
-                    "canal_generador": CANAL_SCOPE_GEN, "canal_hidrofono": CANAL_SCOPE_HIDROFONO,
+                    "canal_acustico": CANAL_SCOPE_ACUSTICO, "canal_generador": CANAL_SCOPE_GEN,
                     "vpp_generador_configurado_V": gen.get_amplitude(),
                     "osciloscopio": ajustes,
                     "simulado": SIMULAR,
                 }
                 base = f"barrido_acustico_{piezo_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
                 guardar_resultados(base, freqs, tiempo, ondas, sat, meta,
-                                   CANAL_SCOPE_GEN, CANAL_SCOPE_HIDROFONO)
+                                   CANAL_SCOPE_ACUSTICO, CANAL_SCOPE_GEN)
             else:
                 print("No se realizó el barrido. Revisa los puntos marcados arriba.")
 
