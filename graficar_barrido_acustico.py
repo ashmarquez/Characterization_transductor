@@ -236,6 +236,23 @@ def encontrar_picos(valores, frecuencias, n=2, min_separacion_khz=10):
     return [(frecuencias[i], valores[i]) for i in top]
 
 
+def zona_solape(f, solape, hueco_khz=15):
+    """Frecuencia donde termina la zona de solape de las frecuencias BAJAS (None si no hay).
+
+    El solape es un bloque que empieza en la frecuencia inicial (con algún hueco por el ruido). Un punto
+    marcado suelto, lejos de ese bloque, es un glitch y no debe extender la zona.
+    """
+    marcadas = f[solape == 1]
+    if len(marcadas) == 0 or marcadas[0] > f.min() + hueco_khz:
+        return None
+    fin = marcadas[0]
+    for x in marcadas[1:]:
+        if x - fin > hueco_khz:
+            break
+        fin = x
+    return float(fin)
+
+
 def meseta_del_maximo(vpp, fiable, i_max):
     """Índices (inicio, fin) de la zona continua alrededor del máximo con Vpp >= (1 - TOLERANCIA_MESETA) * máximo.
 
@@ -265,7 +282,10 @@ def graficar(tabla, ruta_csv):
     en_voltios = np.nanmax(tabla["vpp_acustico_V"]) >= 1.0       # mV si la señal es pequeña, V si es grande
     escala, unidad = (1.0, "V") if en_voltios else (1000.0, "mV")
     vpp = tabla["vpp_acustico_V"] * escala
+    fin_solape = zona_solape(f, tabla["solape"])
     fiable = tabla["solape"] == 0
+    if fin_solape is not None:
+        fiable &= f > fin_solape
 
     fig, ax = plt.subplots(figsize=(10, 6))
     ax.plot(f, vpp, color="tab:blue")
@@ -274,8 +294,8 @@ def graficar(tabla, ruta_csv):
     ax.grid(True, which="major", linestyle="--", linewidth=0.5, alpha=0.4)
 
     # Frecuencias donde el burst eléctrico se pisa con la llegada acústica: el valor no es fiable
-    if (~fiable).any():
-        ax.axvspan(f.min(), f[~fiable].max(), color="gray", alpha=0.15)
+    if fin_solape is not None:
+        ax.axvspan(f.min(), fin_solape, color="gray", alpha=0.15)
         ax.text(f.min(), ax.get_ylim()[1], " burst eléctrico solapado\n con la señal acústica: no fiable",
                 va="top", fontsize=8, color="dimgray")
     if tabla["saturado"].any():
@@ -364,12 +384,15 @@ def procesar_barrido(freqs, t, acustico, gen, ruta_csv,
     if n_ok:
         print(f"   {int(tabla['detectada'].sum())}/{len(freqs)} con señal acústica sobre el ruido "
               f"(el resto da el suelo de ruido)")
-        n_sol, n_sat = int(tabla["solape"].sum()), int(tabla["saturado"].sum())
-        if n_sol:
-            f_sol = tabla["frecuencia_kHz"][tabla["solape"] == 1]
-            print(f"   ⚠️  {n_sol} frecuencias ({f_sol.min():.0f}-{f_sol.max():.0f} kHz) con el burst eléctrico solapado "
-                  f"con la llegada acústica: no son fiables (solo se mide bien por encima de {f_sol.max():.0f} kHz; "
-                  f"para bajar, usa menos ciclos en el burst o más distancia)")
+        n_sat = int(tabla["saturado"].sum())
+        fin_sol = zona_solape(tabla["frecuencia_kHz"], tabla["solape"])
+        if fin_sol is not None:
+            print(f"   ⚠️  Por debajo de {fin_sol:.0f} kHz el burst eléctrico se solapa con la llegada acústica: no es fiable "
+                  f"(para bajar, usa menos ciclos en el burst o más distancia)")
+        n_suelto = int(tabla["solape"].sum()) - (int(((tabla["solape"] == 1) & (tabla["frecuencia_kHz"] <= (fin_sol or 0))).sum()))
+        if n_suelto:
+            f_su = tabla["frecuencia_kHz"][(tabla["solape"] == 1) & (tabla["frecuencia_kHz"] > (fin_sol or 0))]
+            print(f"   ⚠️  {n_suelto} punto(s) sueltos mal medidos (glitch): {', '.join(f'{x:.0f}' for x in f_su[:6])} kHz")
         if n_sat:
             print(f"   ⚠️  {n_sat} frecuencias con el tramo ACÚSTICO recortado por el osciloscopio: sube V/div")
         dur = tabla["duracion_electrica_us"][tabla["valido"] == 1]
