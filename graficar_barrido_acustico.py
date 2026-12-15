@@ -3,18 +3,19 @@ Análisis y graficado del barrido acústico
 =========================================
 Equivalente acústico de graficar_caracterizacion.py.
 
-Montaje (el que usa barrido_acustico.py):
-    CH1 del osciloscopio = señal ACÚSTICA (elemento receptor)
-    CH2 del osciloscopio = señal del GENERADOR de funciones
+Montaje (el que usa barrido_acustico.py; qué canal es cuál se fija ahí con
+CANAL_SCOPE_ACUSTICO / CANAL_SCOPE_GEN y queda guardado en el .npz):
+    canal ACÚSTICO  = señal del elemento receptor (milivoltios)
+    canal GENERADOR = señal del generador de funciones (voltios)
 
-La señal del CH1 empieza con el ruido ELÉCTRICO (el burst del generador que se
+La señal acústica empieza con el ruido ELÉCTRICO (el burst del generador que se
 cuela en el receptor) y solo después llega la señal acústica. Ese tramo
-eléctrico es idéntico al burst del CH2, así que:
+eléctrico es idéntico al burst del generador, así que:
 
-    1. Se mide en el CH2 cuánto dura el burst (del primer al último punto que
+    1. Se mide en el canal del generador cuánto dura el burst (del primer al último punto que
        supera UMBRAL_BURST del pico).
-    2. Se descarta ese mismo tramo (más GUARDA_CICLOS periodos de margen) del CH1.
-    3. En lo que queda del CH1 se busca dónde EMPIEZA la señal acústica (primer punto que
+    2. Se descarta ese mismo tramo (más GUARDA_CICLOS periodos de margen) del canal acústico.
+    3. En lo que queda del canal acústico se busca dónde EMPIEZA la señal acústica (primer punto que
        supera el ruido) y se mide el pico a pico solo en ese tramo: desde su inicio hasta
        la duración del burst + MARGEN_FIN_CICLOS periodos (la señal de un elemento resonante
        "suena" un poco más que el burst). Lo que viene después (reflexiones, ruido) no cuenta.
@@ -39,7 +40,7 @@ import numpy as np
 
 # ---- Parámetros de la separación eléctrico / acústico ----
 UMBRAL_BURST = 0.15     # fracción del pico del generador para dar el burst por iniciado/terminado
-GUARDA_CICLOS = 1.0     # periodos que se descartan del CH1 tras el final del burst eléctrico
+GUARDA_CICLOS = 1.0     # periodos que se descartan del canal acústico tras el final del burst eléctrico
 UMBRAL_ACUSTICO = 0.10  # fracción del pico acústico para dar por iniciada la señal acústica (mínimo 5 veces el ruido)
 MARGEN_FIN_CICLOS = 3.0 # periodos que se miden tras (inicio acústico + duración del burst)
 SNR_MINIMA = 6.0        # pico / ruido por debajo del cual se considera que no hay señal acústica
@@ -200,14 +201,14 @@ def graficar(tabla, ruta_csv):
 
     color_ac = "tab:blue"
     ax.set_xlabel("Frecuencia (kHz)")
-    ax.set_ylabel("Vpp acústico, CH1 (mV)", color=color_ac)
+    ax.set_ylabel("Vpp acústico (mV)", color=color_ac)
     l1, = ax.plot(f, vpp_mv, color=color_ac, label="Vpp acústico")
     ax.tick_params(axis="y", labelcolor=color_ac)
     ax.grid(True, which="major", linestyle="--", linewidth=0.5, alpha=0.4)
 
     ax2 = ax.twinx()
     color_gen = "tab:red"
-    ax2.set_ylabel("Vpp generador, CH2 (V)", color=color_gen)
+    ax2.set_ylabel("Vpp generador (V)", color=color_gen)
     l2, = ax2.plot(f, tabla["vpp_generador_V"], color=color_gen, label="Vpp generador")
     ax2.tick_params(axis="y", labelcolor=color_gen)
     ax2.set_ylim(0, float(np.nanmax(tabla["vpp_generador_V"])) * 1.2)   # desde 0: si es plano, se ve plano
@@ -240,9 +241,9 @@ def graficar_onda_ejemplo(t, acustico, gen, freqs, tabla, resultados, ruta_csv):
     tu = t * 1e6
     fig, (a1, a2) = plt.subplots(2, 1, figsize=(10, 6), sharex=True)
     a1.plot(tu, acustico[i] * 1000, color="tab:blue", linewidth=0.8)
-    a1.set_ylabel("CH1 acústico (mV)")
+    a1.set_ylabel("Canal acústico (mV)")
     a2.plot(tu, gen[i], color="tab:red", linewidth=0.8)
-    a2.set_ylabel("CH2 generador (V)")
+    a2.set_ylabel("Canal generador (V)")
     a2.set_xlabel("Tiempo (µs)")
     if r["i0"] is not None:
         for a in (a1, a2):
@@ -295,8 +296,8 @@ def procesar_barrido(freqs, t, acustico, gen, saturado, ruta_csv,
 def procesar_npz(ruta_npz, umbral=UMBRAL_BURST, guarda_ciclos=GUARDA_CICLOS):
     d = np.load(ruta_npz)
     meta = json.loads(str(d["meta"])) if "meta" in d.files else {}
-    ch_ac = meta.get("canal_acustico", 1)
-    ch_gen = meta.get("canal_generador", 2)
+    ch_ac = meta.get("canal_acustico", 2)
+    ch_gen = meta.get("canal_generador", 1)
     ruta_csv = ruta_npz.replace("_waveforms.npz", ".csv")
     return procesar_barrido(d["freq_kHz"], d["time"], d[f"ch{ch_ac}"], d[f"ch{ch_gen}"],
                             d["saturado"], ruta_csv, umbral, guarda_ciclos)
