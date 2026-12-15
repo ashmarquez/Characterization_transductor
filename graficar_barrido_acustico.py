@@ -301,7 +301,19 @@ def graficar(tabla, ruta_csv):
         fiable &= f > fin_solape
 
     fig, ax = plt.subplots(figsize=(10, 6))
-    ax.plot(f, vpp, color="tab:blue")
+    # Puntos sueltos mal medidos (solape marcado fuera de la zona baja): se interpolan entre sus vecinos buenos
+    # SOLO en la gráfica; el CSV conserva el valor medido.
+    suelto = (tabla["solape"] == 1) & ~np.isnan(vpp)
+    if fin_solape is not None:
+        suelto &= f > fin_solape
+    vpp_dibujo = vpp.copy()
+    if suelto.any() and (~suelto & ~np.isnan(vpp)).sum() >= 2:
+        buenos = ~suelto & ~np.isnan(vpp)
+        vpp_dibujo[suelto] = np.interp(f[suelto], f[buenos], vpp[buenos])
+    ax.plot(f, vpp_dibujo, color="tab:blue")
+    if suelto.any():
+        ax.plot(f[suelto], vpp_dibujo[suelto], "o", mfc="none", mec="tab:gray", markersize=5,
+                label=f"interpolado ({suelto.sum()} punto(s) mal medido(s))")
     ax.set_xlabel("Frecuencia (kHz)")
     ax.set_ylabel(f"Vpp acústico ({unidad})")
     ax.grid(True, which="major", linestyle="--", linewidth=0.5, alpha=0.4)
