@@ -12,7 +12,7 @@ Conexión:
     - Un canal del osciloscopio -> señal del GENERADOR de funciones (voltios; referencia / trigger)
     - El otro canal             -> señal ACÚSTICA (elemento receptor; milivoltios)
   Cuál es cuál se fija en CANAL_SCOPE_GEN / CANAL_SCOPE_ACUSTICO (al final del archivo).
-  El prechequeo avisa si parecen intercambiados (el del generador debe tener mucha más amplitud).
+  El prechequeo guarda graficas/prechequeo_captura.png con las dos ondas para comprobarlo a ojo.
 
 El canal acústico empieza con el ruido eléctrico (el burst del generador, idéntico al
 del canal del generador) y después llega la señal acústica. Para medirla,
@@ -337,9 +337,9 @@ class GeneradorSim:
 class ScopeSim(ScopeWaveform):
     """Osciloscopio simulado.
 
-    CH2 = acústico: ruido eléctrico (copia pequeña del burst) y, 70 µs después, la señal acústica,
+    CH1 = acústico: ruido eléctrico (copia pequeña del burst) y, 70 µs después, la señal acústica,
           con una resonancia en 270 kHz, seguida 45 µs después de un eco 1,5 veces MAYOR (que NO debe contar).
-          CH1 = generador: burst de 5 ciclos y 10,4 Vpp.
+          CH2 = generador: burst de 5 ciclos y 10,4 Vpp.
     """
     XINCR = 20e-9
     T0 = -20e-6
@@ -379,11 +379,33 @@ class ScopeSim(ScopeWaveform):
         llegada = ((t >= self.TOF) & (t < self.TOF + dur)) * np.sin(w * (t - self.TOF))
         eco = ((t >= self.TOF + 45e-6) & (t < self.TOF + 45e-6 + dur)) * np.sin(w * (t - self.TOF))  # reflexión tardía
         ruido = lambda s: s * self.rng.standard_normal(t.size)
-        volt = {1: (5.2 * burst + ruido(0.002)).astype(np.float32),
-                2: (0.075 * burst + self.amp_acustica() / 2 * (llegada + 1.5 * eco) + ruido(0.002)).astype(np.float32)}
+        volt = {2: (5.2 * burst + ruido(0.002)).astype(np.float32),
+                1: (0.075 * burst + self.amp_acustica() / 2 * (llegada + 1.5 * eco) + ruido(0.002)).astype(np.float32)}
         return {c: volt[c] for c in canales}, False
 
     def ajustes(self): return {'idn': 'SIMULADO'}
+
+
+def guardar_captura_prueba(t, volt, canal_acustico, canal_gen, carpeta="graficas"):
+    """PNG con las dos ondas de la captura de prueba, para ver a ojo qué canal es cuál y dónde está el trigger."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    os.makedirs(carpeta, exist_ok=True)
+    fig, ejes = plt.subplots(2, 1, figsize=(10, 6), sharex=True)
+    for eje, ch, nombre, color in ((ejes[0], canal_acustico, "acústico", "tab:blue"),
+                                   (ejes[1], canal_gen, "generador", "tab:red")):
+        eje.plot(t * 1e6, volt[ch], color=color, linewidth=0.8)
+        eje.set_ylabel(f"CH{ch} {nombre} (V)\nVpp = {np.ptp(volt[ch]):.3f} V")
+        eje.grid(True, linestyle="--", linewidth=0.5, alpha=0.4)
+        if t[0] <= 0 <= t[-1]:
+            eje.axvline(0, color="black", linestyle=":", alpha=0.7)
+    ejes[1].set_xlabel("Tiempo respecto al trigger (µs); la línea punteada es t = 0")
+    fig.tight_layout()
+    ruta = os.path.join(carpeta, "prechequeo_captura.png")
+    fig.savefig(ruta, dpi=120)
+    plt.close(fig)
+    print(f"  🖼️  Captura de prueba guardada en: {ruta}")
 
 
 # ============================================================
@@ -439,12 +461,15 @@ def prechequeo(scope, gen, canal_acustico: int, canal_gen: int, freq_min_khz: fl
                 print("  ⚠️  Señal recortada (saturada): sube la escala V/div")
                 todo_bien = False
             vpp_ac, vpp_g = float(np.ptp(volt[canal_acustico])), float(np.ptp(volt[canal_gen]))
+            guardar_captura_prueba(t, volt, canal_acustico, canal_gen)
+            if t[0] > 0:
+                print(f"  ⚠️  La ventana empieza en +{t[0] * 1e6:.1f} µs DESPUÉS del trigger: el inicio del burst del "
+                      f"generador (t = 0) queda fuera y no se puede medir su duración. Mueve la posición horizontal "
+                      f"para que la pantalla incluya el trigger.")
             if vpp_g < 3 * vpp_ac:
-                print(f"  ❌ Los canales parecen intercambiados: el del generador (CH{canal_gen}) tiene {vpp_g:.3f} Vpp "
-                      f"y el acústico (CH{canal_acustico}) {vpp_ac:.3f} Vpp. El generador debe tener MUCHA más amplitud.\n"
-                      f"     Intercambia CANAL_SCOPE_GEN y CANAL_SCOPE_ACUSTICO al final de barrido_acustico.py "
-                      f"(o los cables).")
-                return False
+                print(f"  ⚠️  Amplitudes inesperadas: el generador (CH{canal_gen}) tiene {vpp_g:.3f} Vpp y el "
+                      f"acústico (CH{canal_acustico}) {vpp_ac:.3f} Vpp; lo normal es que el generador (voltios) "
+                      f"tenga mucha más. Mira graficas/prechequeo_captura.png.")
             freq_khz = gen.get_frequency_hz() / 1000
             r = separar_electrico_acustico(t, volt[canal_acustico], volt[canal_gen], freq_khz)
             if r["valido"]:
@@ -545,8 +570,8 @@ if __name__ == "__main__":
     PUERTO_GENERADOR = "auto"
 
     CANAL_GENERADOR_SALIDA = 1   # canal físico del AFG1022 que excita el elemento
-    CANAL_SCOPE_GEN = 1          # osciloscopio: señal del generador de funciones (voltios)
-    CANAL_SCOPE_ACUSTICO = 2     # osciloscopio: señal acústica (milivoltios)
+    CANAL_SCOPE_ACUSTICO = 1     # osciloscopio: señal acústica (hidrófono / elemento receptor)
+    CANAL_SCOPE_GEN = 2          # osciloscopio: señal del generador de funciones
     CANALES_GUARDAR = (1, 2)     # hacen falta los dos para separar el tramo eléctrico del acústico
 
     # Mismo rango que la caracterización eléctrica
