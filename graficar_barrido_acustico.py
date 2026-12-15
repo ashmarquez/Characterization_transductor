@@ -14,7 +14,10 @@ eléctrico es idéntico al burst del CH2, así que:
     1. Se mide en el CH2 cuánto dura el burst (del primer al último punto que
        supera UMBRAL_BURST del pico).
     2. Se descarta ese mismo tramo (más GUARDA_CICLOS periodos de margen) del CH1.
-    3. El Vpp acústico es el pico a pico del CH1 que queda después.
+    3. En lo que queda del CH1 se busca dónde EMPIEZA la señal acústica (primer punto que
+       supera el ruido) y se mide el pico a pico solo en ese tramo: desde su inicio hasta
+       la duración del burst + MARGEN_FIN_CICLOS periodos (la señal de un elemento resonante
+       "suena" un poco más que el burst). Lo que viene después (reflexiones, ruido) no cuenta.
 
 Entrada : barrido_acustico_<id>_<fecha>_waveforms.npz  (formas de onda completas)
           o el CSV de la tabla ya calculada (solo se grafica)
@@ -37,44 +40,50 @@ import numpy as np
 # ---- Parámetros de la separación eléctrico / acústico ----
 UMBRAL_BURST = 0.15     # fracción del pico del generador para dar el burst por iniciado/terminado
 GUARDA_CICLOS = 1.0     # periodos que se descartan del CH1 tras el final del burst eléctrico
+UMBRAL_ACUSTICO = 0.10  # fracción del pico acústico para dar por iniciada la señal acústica (mínimo 5 veces el ruido)
+MARGEN_FIN_CICLOS = 3.0 # periodos que se miden tras (inicio acústico + duración del burst)
+SNR_MINIMA = 6.0        # pico / ruido por debajo del cual se considera que no hay señal acústica
 
 COLUMNAS = ["frecuencia_kHz", "vpp_acustico_V", "vpp_generador_V", "ganancia",
-            "vpp_ch1_total_V", "duracion_electrica_us", "vpp_ruido_V", "saturado", "valido"]
+            "vpp_ch1_total_V", "duracion_electrica_us", "vpp_ruido_V", "detectada", "saturado", "valido"]
 
 
 # ============================================================
 #   SEPARACIÓN ELÉCTRICO / ACÚSTICO
 # ============================================================
 def separar_electrico_acustico(t, acustico, gen, freq_khz,
-                               umbral=UMBRAL_BURST, guarda_ciclos=GUARDA_CICLOS):
-    """Mide el Vpp acústico de UNA frecuencia quitando del CH1 el tramo eléctrico.
+                               umbral=UMBRAL_BURST, guarda_ciclos=GUARDA_CICLOS,
+                               umbral_ac=UMBRAL_ACUSTICO, margen_fin_ciclos=MARGEN_FIN_CICLOS):
+    """Mide el Vpp acústico de UNA frecuencia: quita el tramo eléctrico y acota la señal acústica.
 
-    Devuelve un dict con: vpp_acustico, vpp_generador, vpp_total, duracion_electrica_us,
-    vpp_ruido, valido, motivo y los índices i0, i1 (burst eléctrico) e i_ac (inicio del tramo acústico).
+    Devuelve un dict con: vpp_acustico, vpp_generador, vpp_total, duracion_electrica_us, vpp_ruido,
+    detectada (hay señal acústica sobre el ruido), valido, motivo y los índices i0, i1 (burst eléctrico),
+    i_ac (fin de la zona descartada) e i_on, i_off (tramo acústico donde se mide).
     """
     n = len(acustico)
     dt = float(t[1] - t[0])
     periodo_n = 1.0 / (freq_khz * 1e3 * dt)          # muestras por periodo
 
     res = {"vpp_acustico": np.nan, "vpp_generador": float(np.ptp(gen)), "vpp_total": float(np.ptp(acustico)),
-           "duracion_electrica_us": np.nan, "vpp_ruido": np.nan, "valido": False, "motivo": "",
-           "i0": None, "i1": None, "i_ac": None}
+           "duracion_electrica_us": np.nan, "vpp_ruido": np.nan, "detectada": False, "valido": False,
+           "motivo": "", "i0": None, "i1": None, "i_ac": None, "i_on": None, "i_off": None}
 
     g = gen - np.median(gen)
-    pico = float(np.abs(g).max())
-    if pico <= 0:
+    pico_gen = float(np.abs(g).max())
+    if pico_gen <= 0:
         res["motivo"] = "el generador no tiene señal"
         return res
 
-    idx = np.flatnonzero(np.abs(g) >= umbral * pico)
+    idx = np.flatnonzero(np.abs(g) >= umbral * pico_gen)
     i0, i1 = int(idx[0]), int(idx[-1])
+    largo_burst = i1 - i0 + 1
     res["i0"], res["i1"] = i0, i1
-    res["duracion_electrica_us"] = (i1 - i0 + 1) * dt * 1e6
+    res["duracion_electrica_us"] = largo_burst * dt * 1e6
 
     if i1 >= n - 2:
         res["motivo"] = "el generador sigue activo al final de la ventana (¿onda continua o ventana corta?)"
         return res
-    if (i1 - i0 + 1) < 2 * periodo_n:
+    if largo_burst < 2 * periodo_n:
         res["motivo"] = "burst del generador de menos de 2 periodos (¿glitch?)"
         return res
 
@@ -82,15 +91,31 @@ def separar_electrico_acustico(t, acustico, gen, freq_khz,
     res["i_ac"] = i_ac
     tramo = acustico[i_ac:]
     if len(tramo) < periodo_n:
-        res["motivo"] = "no queda ventana tras el tramo eléctrico (aumenta PUNTOS o el retardo horizontal)"
+        res["motivo"] = "no queda ventana tras el tramo eléctrico (el burst ocupa casi toda la ventana)"
         return res
-    res["vpp_acustico"] = float(np.ptp(tramo))
 
     previo = acustico[:max(0, i0 - int(round(periodo_n)))]   # antes del burst: solo ruido
     if len(previo) >= 20:
         res["vpp_ruido"] = float(np.ptp(previo))
 
+    # --- dónde empieza y termina la señal acústica ---
+    x = tramo - np.median(tramo)
+    pico = float(np.abs(x).max())
+    sigma = 1.4826 * float(np.median(np.abs(x)))         # ruido robusto (el tramo es casi todo silencio)
     res["valido"] = True
+    if pico < SNR_MINIMA * sigma or pico <= 0:
+        # Nada por encima del ruido: se da el suelo de ruido y se marca como no detectada
+        res["vpp_acustico"] = float(np.ptp(tramo))
+        res["i_on"], res["i_off"] = i_ac, n - 1
+        res["motivo"] = "sin señal acústica sobre el ruido"
+        return res
+
+    umbral_abs = min(max(umbral_ac * pico, 5 * sigma), 0.5 * pico)
+    j0 = int(np.flatnonzero(np.abs(x) >= umbral_abs)[0])
+    j1 = min(len(tramo) - 1, j0 + largo_burst + int(round(margen_fin_ciclos * periodo_n)))
+    res["vpp_acustico"] = float(np.ptp(tramo[j0:j1 + 1]))
+    res["i_on"], res["i_off"] = i_ac + j0, i_ac + j1
+    res["detectada"] = True
     return res
 
 
@@ -111,6 +136,7 @@ def analizar_barrido(freqs, t, acustico, gen, saturado=None,
         "vpp_ch1_total_V": np.array([r["vpp_total"] for r in resultados]),
         "duracion_electrica_us": np.array([r["duracion_electrica_us"] for r in resultados]),
         "vpp_ruido_V": np.array([r["vpp_ruido"] for r in resultados]),
+        "detectada": np.array([int(r["detectada"]) for r in resultados]),
         "saturado": np.zeros(len(freqs), dtype=int) if saturado is None else np.asarray(saturado, dtype=int),
         "valido": np.array([int(r["valido"]) for r in resultados]),
     }
@@ -222,9 +248,9 @@ def graficar_onda_ejemplo(t, acustico, gen, freqs, tabla, resultados, ruta_csv):
         for a in (a1, a2):
             a.axvspan(tu[r["i0"]], tu[r["i1"]], color="gray", alpha=0.25)
         a1.text(tu[r["i0"]], a1.get_ylim()[1], " tramo eléctrico (descartado)", va="top", fontsize=8)
-    if r["i_ac"] is not None and r["i_ac"] < len(tu):
-        a1.axvspan(tu[r["i_ac"]], tu[-1], color="tab:green", alpha=0.12)
-        a1.text(tu[r["i_ac"]], a1.get_ylim()[0], " tramo acústico medido", va="bottom", fontsize=8)
+    if r["i_on"] is not None:
+        a1.axvspan(tu[r["i_on"]], tu[r["i_off"]], color="tab:green", alpha=0.15)
+        a1.text(tu[r["i_on"]], a1.get_ylim()[0], " tramo acústico medido", va="bottom", fontsize=8)
     for a in (a1, a2):
         a.grid(True, linestyle="--", linewidth=0.5, alpha=0.4)
     titulo = f"{freqs[i]:.0f} kHz"
@@ -256,6 +282,8 @@ def procesar_barrido(freqs, t, acustico, gen, saturado, ruta_csv,
         for m in motivos:
             print(f"   ⚠️  {m}")
     if n_ok:
+        print(f"   {int(tabla['detectada'].sum())}/{len(freqs)} con señal acústica sobre el ruido "
+              f"(el resto da el suelo de ruido)")
         dur = tabla["duracion_electrica_us"][tabla["valido"] == 1]
         print(f"   Duración del tramo eléctrico: {np.nanmin(dur):.1f} - {np.nanmax(dur):.1f} µs")
 

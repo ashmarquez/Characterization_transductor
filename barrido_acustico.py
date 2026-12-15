@@ -38,8 +38,8 @@ Contenido del .npz (mismo criterio que el scanner tank):
 
 IMPORTANTE: durante el barrido NO se debe tocar la escala vertical, la base de
 tiempos ni el trigger del osciloscopio: el escalado se lee una sola vez al
-empezar. La ventana transferida (PUNTOS) debe abarcar el burst eléctrico Y la
-llegada acústica completa: el prechequeo imprime cuántos µs cubre.
+empezar. Se transfiere lo que se ve en la pantalla del osciloscopio, que debe abarcar
+el burst eléctrico Y la llegada acústica completa: el prechequeo imprime cuántos µs cubre.
 
 Uso:
     python barrido_acustico.py           # con equipos
@@ -68,7 +68,8 @@ from graficar_barrido_acustico import procesar_barrido, separar_electrico_acusti
 class ScopeWaveform(TektronixScope):
     """TektronixScope + adquisición de la forma de onda completa."""
 
-    PUNTOS = 5000          # puntos transferidos por canal (máx. = longitud de registro, 20000 en el TBS1000C)
+    PUNTOS = None          # None = transferir exactamente lo que se ve en pantalla (10 divisiones);
+                           # un número = ese máximo de puntos, centrados en la pantalla (tope: registro, 20000)
     SATURACION_ADC = 126   # |valor crudo| >= esto => señal recortada (rango int8: ±127)
 
     def __init__(self, port: str, retardo_consulta: float = 0.2):
@@ -150,7 +151,8 @@ class ScopeWaveform(TektronixScope):
                 # La pantalla muestra solo parte del registro: centrar la ventana en el centro de la pantalla
                 t_centro = pre['hdelay'] + (0.5 - pre['hpos'] / 100.0) * 10.0 * pre['hscale']
                 centro = int(round((t_centro - pre['xzero']) / pre['xincr'])) + 1
-                n = min(self.PUNTOS, pre['n_registro'])
+                n_pantalla = int(round(10.0 * pre['hscale'] / pre['xincr']))
+                n = min(n_pantalla if self.PUNTOS is None else self.PUNTOS, pre['n_registro'])
                 ini = min(max(centro - n // 2, 1), pre['n_registro'] - n + 1)
                 self._write(f'DATa:STARt {ini}')
                 self._write(f'DATa:STOP {ini + n - 1}')
@@ -279,7 +281,7 @@ class ScopeSim(ScopeWaveform):
     """Osciloscopio simulado.
 
     CH1 = acústico: ruido eléctrico (copia pequeña del burst) y, 70 µs después, la señal acústica,
-          con una resonancia en 270 kHz.   CH2 = generador: burst de 5 ciclos y 10,4 Vpp.
+          con una resonancia en 270 kHz, seguida 45 µs después de un eco 1,5 veces MAYOR (que NO debe contar).   CH2 = generador: burst de 5 ciclos y 10,4 Vpp.
     """
     XINCR = 20e-9
     T0 = -20e-6
@@ -317,9 +319,10 @@ class ScopeSim(ScopeWaveform):
         dur = self.CICLOS / f
         burst = ((t >= 0) & (t < dur)) * np.sin(w * t)
         llegada = ((t >= self.TOF) & (t < self.TOF + dur)) * np.sin(w * (t - self.TOF))
+        eco = ((t >= self.TOF + 45e-6) & (t < self.TOF + 45e-6 + dur)) * np.sin(w * (t - self.TOF))  # reflexión tardía
         ruido = lambda s: s * self.rng.standard_normal(t.size)
         volt = {2: (5.2 * burst + ruido(0.002)).astype(np.float32),
-                1: (0.075 * burst + self.amp_acustica() / 2 * llegada + ruido(0.002)).astype(np.float32)}
+                1: (0.075 * burst + self.amp_acustica() / 2 * (llegada + 1.5 * eco) + ruido(0.002)).astype(np.float32)}
         return {c: volt[c] for c in canales}, False
 
     def ajustes(self): return {'idn': 'SIMULADO'}
