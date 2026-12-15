@@ -40,8 +40,9 @@ Contenido del .npz (mismo criterio que el scanner tank):
 
 IMPORTANTE: durante el barrido NO se debe tocar la escala vertical, la base de
 tiempos ni el trigger del osciloscopio: el escalado se lee una sola vez al
-empezar. Se transfiere lo que se ve en la pantalla del osciloscopio, que debe abarcar
-el burst eléctrico Y la llegada acústica completa: el prechequeo imprime cuántos µs cubre.
+empezar. Se transfiere TODO el registro del osciloscopio (no solo lo visible en pantalla), que
+debe abarcar el burst eléctrico Y la llegada acústica completa: el prechequeo imprime cuántos µs
+cubre y avisa si el trigger (t = 0) queda fuera.
 
 Uso:
     python barrido_acustico.py           # con equipos
@@ -70,8 +71,11 @@ from graficar_barrido_acustico import procesar_barrido, separar_electrico_acusti
 class ScopeWaveform(TektronixScope):
     """TektronixScope + adquisición de la forma de onda completa."""
 
-    PUNTOS = None          # None = transferir exactamente lo que se ve en pantalla (10 divisiones);
-                           # un número = ese máximo de puntos, centrados en la pantalla (tope: registro, 20000)
+    # "registro": se transfiere TODO el registro del osciloscopio (hasta 20000 puntos), que incluye el
+    #             burst del generador aunque la pantalla esté desplazada y no lo muestre. Es lo necesario aquí.
+    # "pantalla": solo lo que se ve en las 10 divisiones (puede dejar fuera el burst si se mueve la posición horizontal)
+    VENTANA = "registro"
+    PUNTOS = None          # tope de puntos por canal (None = sin tope); si es menor, se centra en la pantalla
     SATURACION_ADC = 126   # |valor crudo| >= esto => señal recortada (rango int8: ±127)
 
     def __init__(self, port: str, retardo_consulta: float = 0.2):
@@ -154,7 +158,8 @@ class ScopeWaveform(TektronixScope):
                 t_centro = pre['hdelay'] + (0.5 - pre['hpos'] / 100.0) * 10.0 * pre['hscale']
                 centro = int(round((t_centro - pre['xzero']) / pre['xincr'])) + 1
                 n_pantalla = int(round(10.0 * pre['hscale'] / pre['xincr']))
-                n = min(n_pantalla if self.PUNTOS is None else self.PUNTOS, pre['n_registro'])
+                n_base = pre['n_registro'] if self.VENTANA == "registro" else min(n_pantalla, pre['n_registro'])
+                n = min(n_base, self.PUNTOS or n_base)
                 ini = min(max(centro - n // 2, 1), pre['n_registro'] - n + 1)
                 self._write(f'DATa:STARt {ini}')
                 self._write(f'DATa:STOP {ini + n - 1}')
@@ -460,16 +465,11 @@ def prechequeo(scope, gen, canal_acustico: int, canal_gen: int, freq_min_khz: fl
             if sat:
                 print("  ⚠️  Señal recortada (saturada): sube la escala V/div")
                 todo_bien = False
-            vpp_ac, vpp_g = float(np.ptp(volt[canal_acustico])), float(np.ptp(volt[canal_gen]))
             guardar_captura_prueba(t, volt, canal_acustico, canal_gen)
             if t[0] > 0:
-                print(f"  ⚠️  La ventana empieza en +{t[0] * 1e6:.1f} µs DESPUÉS del trigger: el inicio del burst del "
+                print(f"  ⚠️  El registro empieza en +{t[0] * 1e6:.1f} µs DESPUÉS del trigger: el inicio del burst del "
                       f"generador (t = 0) queda fuera y no se puede medir su duración. Mueve la posición horizontal "
-                      f"para que la pantalla incluya el trigger.")
-            if vpp_g < 3 * vpp_ac:
-                print(f"  ⚠️  Amplitudes inesperadas: el generador (CH{canal_gen}) tiene {vpp_g:.3f} Vpp y el "
-                      f"acústico (CH{canal_acustico}) {vpp_ac:.3f} Vpp; lo normal es que el generador (voltios) "
-                      f"tenga mucha más. Mira graficas/prechequeo_captura.png.")
+                      f"del osciloscopio para que el registro incluya el trigger.")
             freq_khz = gen.get_frequency_hz() / 1000
             r = separar_electrico_acustico(t, volt[canal_acustico], volt[canal_gen], freq_khz)
             if r["valido"]:
