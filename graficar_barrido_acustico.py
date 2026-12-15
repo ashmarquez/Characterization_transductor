@@ -44,6 +44,8 @@ GUARDA_CICLOS = 1.0     # periodos que se descartan del canal acústico tras el 
 UMBRAL_ACUSTICO = 0.10  # fracción del pico acústico para dar por iniciada la señal acústica (mínimo 5 veces el ruido)
 MARGEN_FIN_CICLOS = 3.0 # periodos que se miden tras (inicio acústico + duración del burst)
 SNR_MINIMA = 6.0        # pico / ruido por debajo del cual se considera que no hay señal acústica
+TOLERANCIA_MESETA = 0.02  # la meseta del máximo son las frecuencias con Vpp >= (1 - esto) * máximo
+HUECO_MESETA = 3        # puntos seguidos por debajo del umbral que se toleran dentro de la meseta (ruido de 0,1 V)
 
 COLUMNAS = ["frecuencia_kHz", "vpp_acustico_V", "vpp_generador_V", "ganancia",
             "vpp_ch1_total_V", "duracion_electrica_us", "vpp_ruido_V", "detectada", "solape", "saturado", "valido"]
@@ -234,6 +236,25 @@ def encontrar_picos(valores, frecuencias, n=2, min_separacion_khz=10):
     return [(frecuencias[i], valores[i]) for i in top]
 
 
+def meseta_del_maximo(vpp, fiable, i_max):
+    """Índices (inicio, fin) de la zona continua alrededor del máximo con Vpp >= (1 - TOLERANCIA_MESETA) * máximo.
+
+    Se toleran huecos de hasta HUECO_MESETA puntos (el ruido de 0,1 V hace que un punto suelto baje del umbral)
+    y no se entra en las frecuencias no fiables.
+    """
+    umbral = vpp[i_max] * (1 - TOLERANCIA_MESETA)
+    ok = fiable & (vpp >= umbral)
+
+    def extender(paso):
+        k, ultimo = i_max, i_max
+        while 0 <= k + paso < len(vpp) and fiable[k + paso] and (k + paso - ultimo) * paso <= HUECO_MESETA:
+            k += paso
+            if ok[k]:
+                ultimo = k
+        return ultimo
+    return extender(-1), extender(+1)
+
+
 def graficar(tabla, ruta_csv):
     """Vpp acústico frente a la frecuencia, con el máximo marcado (frecuencia y valor)."""
     import matplotlib
@@ -260,18 +281,23 @@ def graficar(tabla, ruta_csv):
     if tabla["saturado"].any():
         sat = tabla["saturado"] == 1
         ax.plot(f[sat], vpp[sat], "r.", markersize=4, label="tramo acústico recortado")
-        ax.legend(loc="upper right")
 
-    # Máximo (solo entre las frecuencias fiables)
+    # Máximo y su meseta (solo entre las frecuencias fiables)
     candidatos = np.where(fiable & ~np.isnan(vpp), vpp, -np.inf)
     if np.isfinite(candidatos.max()):
         i = int(np.argmax(candidatos))
-        ax.axvline(f[i], color="black", linestyle=":", alpha=0.7)
-        ax.plot(f[i], vpp[i], "o", color="tab:red")
-        ax.annotate(f"Máximo: {vpp[i]:.2f} {unidad}\na {f[i]:.0f} kHz", xy=(f[i], vpp[i]),
-                    xytext=(12, -34), textcoords="offset points", fontsize=10,
-                    arrowprops=dict(arrowstyle="-", color="black", alpha=0.6))
-        print(f"   Máximo: {vpp[i]:.2f} {unidad} a {f[i]:.0f} kHz")
+        i0, i1 = meseta_del_maximo(vpp, fiable, i)
+        f_lo, f_hi = f[i0], f[i1]
+        v_lo = float(np.nanmin(vpp[i0:i1 + 1]))
+        ax.axvspan(f_lo, f_hi, color="tab:orange", alpha=0.25,
+                   label=f"Meseta del máximo (≥ {100 * (1 - TOLERANCIA_MESETA):.0f} %): "
+                         f"{f_lo:.0f}-{f_hi:.0f} kHz, {v_lo:.2f}-{vpp[i]:.2f} {unidad}\n"
+                         f"centro ≈ {(f_lo + f_hi) / 2:.0f} kHz")
+        ax.plot(f[i], vpp[i], "o", color="tab:red", zorder=5,
+                label=f"Máximo: {vpp[i]:.2f} {unidad} a {f[i]:.0f} kHz")
+        print(f"   Máximo: {vpp[i]:.2f} {unidad} a {f[i]:.0f} kHz; meseta {f_lo:.0f}-{f_hi:.0f} kHz "
+              f"({v_lo:.2f}-{vpp[i]:.2f} {unidad})")
+    ax.legend(loc="lower right", fontsize=9)
     fig.tight_layout()
 
     carpeta = os.path.join(os.path.dirname(ruta_csv) or ".", "graficas")
