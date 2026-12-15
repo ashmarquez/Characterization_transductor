@@ -263,6 +263,25 @@ def procesos_usando(ruta: str):
     return sorted(usando.items())
 
 
+def leer_burst(gen):
+    """(burst_activo, n_ciclos) del generador; (None, None) si no responde. Solo lectura."""
+    if hasattr(gen, "leer_burst"):
+        return gen.leer_burst()
+    try:
+        c = gen.canal
+        gen._write(f"SOURce{c}:BURSt:STATe?")
+        time.sleep(0.2)
+        activo = gen._read().strip() in ("1", "ON")
+        ciclos = None
+        if activo:
+            gen._write(f"SOURce{c}:BURSt:NCYCles?")
+            time.sleep(0.2)
+            ciclos = int(float(gen._read()))
+        return activo, ciclos
+    except (OSError, ValueError):
+        return None, None
+
+
 def equipos_libres() -> bool:
     """Avisa y devuelve False si otro programa tiene abierto el osciloscopio o el generador."""
     libres = True
@@ -305,6 +324,7 @@ class GeneradorSim:
         print("✅ Generador SIMULADO")
         return True
 
+    def leer_burst(self): return True, 5
     def output_enabled(self): return True
     def get_amplitude(self): return 10.4
     def get_frequency_hz(self): return self.freq_khz * 1000
@@ -366,7 +386,7 @@ class ScopeSim(ScopeWaveform):
 # ============================================================
 #   PRECHEQUEO
 # ============================================================
-def prechequeo(scope, gen, canal_acustico: int, canal_gen: int) -> bool:
+def prechequeo(scope, gen, canal_acustico: int, canal_gen: int, freq_min_khz: float = 100.0) -> bool:
     print("\n🔎 Verificando equipos antes de empezar...\n")
     todo_bien = True
 
@@ -378,6 +398,13 @@ def prechequeo(scope, gen, canal_acustico: int, canal_gen: int) -> bool:
         todo_bien = False
     print(f"  Vpp configurado: {gen.get_amplitude():.3f} V")
     print(f"  Frecuencia actual: {gen.get_frequency_hz() / 1000:.3f} kHz")
+    burst, ciclos = leer_burst(gen)
+    if burst:
+        print(f"  Modo burst: {ciclos} ciclos (dura {ciclos / freq_min_khz * 1e3:.1f} µs a {freq_min_khz:.0f} kHz)")
+    elif burst is False:
+        print("  Modo burst: desactivado (onda continua: no se puede separar el tramo eléctrico del acústico)")
+    else:
+        print("  Modo burst: no se pudo leer")
 
     print("\nOsciloscopio TBS1000C:")
     for ch, nombre in ((canal_acustico, "acústico"), (canal_gen, "generador")):
@@ -391,6 +418,13 @@ def prechequeo(scope, gen, canal_acustico: int, canal_gen: int) -> bool:
             t = scope.preparar_captura((canal_acustico, canal_gen))
             print(f"  Ventana transferida: {len(t)} puntos, de {t[0] * 1e6:.1f} a {t[-1] * 1e6:.1f} µs "
                   f"({(t[-1] - t[0]) * 1e6:.1f} µs)")
+            if burst and ciclos:
+                dur_max_us = ciclos / freq_min_khz * 1e3
+                span_us = (t[-1] - t[0]) * 1e6
+                if dur_max_us >= 0.6 * span_us:
+                    print(f"  ⚠️  A {freq_min_khz:.0f} kHz el burst ({dur_max_us:.1f} µs) casi llena la ventana "
+                          f"({span_us:.1f} µs): no cabrá la señal acústica. Amplía la base de tiempos, "
+                          f"sube la frecuencia inicial o baja los ciclos del burst.")
             volt, sat = scope.capturar((canal_acustico, canal_gen))
             for ch, nombre in ((canal_acustico, "acústico"), (canal_gen, "generador")):
                 vpp = float(np.ptp(volt[ch]))
@@ -534,7 +568,7 @@ if __name__ == "__main__":
             if piezo_id is None:
                 piezo_id = solicitar_identificador_piezo()
 
-            if prechequeo(scope, gen, CANAL_SCOPE_ACUSTICO, CANAL_SCOPE_GEN):
+            if prechequeo(scope, gen, CANAL_SCOPE_ACUSTICO, CANAL_SCOPE_GEN, FREQ_INICIO_KHZ):
                 freqs, tiempo, ondas, sat, ajustes = barrido_acustico(
                     scope, gen, CANAL_SCOPE_ACUSTICO, CANAL_SCOPE_GEN,
                     FREQ_INICIO_KHZ, FREQ_FIN_KHZ, PASO_KHZ, SEGUNDOS_ESTABILIZACION,
