@@ -235,6 +235,7 @@ def encontrar_picos(valores, frecuencias, n=2, min_separacion_khz=10):
 
 
 def graficar(tabla, ruta_csv):
+    """Vpp acústico frente a la frecuencia, con el máximo marcado (frecuencia y valor)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -244,40 +245,33 @@ def graficar(tabla, ruta_csv):
     escala, unidad = (1.0, "V") if en_voltios else (1000.0, "mV")
     vpp = tabla["vpp_acustico_V"] * escala
     fiable = tabla["solape"] == 0
-    fig, ax = plt.subplots(figsize=(10, 6))
 
-    color_ac = "tab:blue"
+    fig, ax = plt.subplots(figsize=(10, 6))
+    ax.plot(f, vpp, color="tab:blue")
     ax.set_xlabel("Frecuencia (kHz)")
-    ax.set_ylabel(f"Vpp acústico ({unidad})", color=color_ac)
-    l1, = ax.plot(f, vpp, color=color_ac, label="Vpp acústico")
-    ax.tick_params(axis="y", labelcolor=color_ac)
+    ax.set_ylabel(f"Vpp acústico ({unidad})")
     ax.grid(True, which="major", linestyle="--", linewidth=0.5, alpha=0.4)
 
     # Frecuencias donde el burst eléctrico se pisa con la llegada acústica: el valor no es fiable
     if (~fiable).any():
-        corte = f[~fiable].max()
-        ax.axvspan(f.min(), corte, color="gray", alpha=0.15)
+        ax.axvspan(f.min(), f[~fiable].max(), color="gray", alpha=0.15)
         ax.text(f.min(), ax.get_ylim()[1], " burst eléctrico solapado\n con la señal acústica: no fiable",
                 va="top", fontsize=8, color="dimgray")
     if tabla["saturado"].any():
-        s_ = tabla["saturado"] == 1
-        ax.plot(f[s_], vpp[s_], "r.", markersize=4, label="tramo acústico recortado")
+        sat = tabla["saturado"] == 1
+        ax.plot(f[sat], vpp[sat], "r.", markersize=4, label="tramo acústico recortado")
+        ax.legend(loc="upper right")
 
-    ax2 = ax.twinx()
-    color_gen = "tab:red"
-    ax2.set_ylabel("Vpp generador (V)", color=color_gen)
-    l2, = ax2.plot(f, tabla["vpp_generador_V"], color=color_gen, label="Vpp generador")
-    ax2.tick_params(axis="y", labelcolor=color_gen)
-    ax2.set_ylim(0, float(np.nanmax(tabla["vpp_generador_V"])) * 1.2)   # desde 0: si es plano, se ve plano
-
-    f_ok, v_ok = f[fiable], vpp[fiable]
-    for fp, vp in encontrar_picos(v_ok, f_ok):
-        ax.axvline(fp, color=color_ac, linestyle=":", alpha=0.8)
-        ax.annotate(f"{fp:.1f} kHz", xy=(fp, vp), xytext=(5, 5), textcoords="offset points",
-                    color=color_ac, fontsize=8)
-
-    handles, etiquetas = ax.get_legend_handles_labels()
-    ax.legend(handles + [l2], etiquetas + [l2.get_label()], loc="upper right")
+    # Máximo (solo entre las frecuencias fiables)
+    candidatos = np.where(fiable & ~np.isnan(vpp), vpp, -np.inf)
+    if np.isfinite(candidatos.max()):
+        i = int(np.argmax(candidatos))
+        ax.axvline(f[i], color="black", linestyle=":", alpha=0.7)
+        ax.plot(f[i], vpp[i], "o", color="tab:red")
+        ax.annotate(f"Máximo: {vpp[i]:.2f} {unidad}\na {f[i]:.0f} kHz", xy=(f[i], vpp[i]),
+                    xytext=(12, -34), textcoords="offset points", fontsize=10,
+                    arrowprops=dict(arrowstyle="-", color="black", alpha=0.6))
+        print(f"   Máximo: {vpp[i]:.2f} {unidad} a {f[i]:.0f} kHz")
     fig.tight_layout()
 
     carpeta = os.path.join(os.path.dirname(ruta_csv) or ".", "graficas")
