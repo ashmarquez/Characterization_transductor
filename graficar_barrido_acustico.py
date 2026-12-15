@@ -46,7 +46,7 @@ MARGEN_FIN_CICLOS = 3.0 # periodos que se miden tras (inicio acústico + duraci�
 SNR_MINIMA = 6.0        # pico / ruido por debajo del cual se considera que no hay señal acústica
 
 COLUMNAS = ["frecuencia_kHz", "vpp_acustico_V", "vpp_generador_V", "ganancia",
-            "vpp_ch1_total_V", "duracion_electrica_us", "vpp_ruido_V", "detectada", "saturado", "valido"]
+            "vpp_ch1_total_V", "duracion_electrica_us", "vpp_ruido_V", "detectada", "solape", "saturado", "valido"]
 
 
 # ============================================================
@@ -58,7 +58,7 @@ def separar_electrico_acustico(t, acustico, gen, freq_khz,
     """Mide el Vpp acústico de UNA frecuencia: quita el tramo eléctrico y acota la señal acústica.
 
     Devuelve un dict con: vpp_acustico, vpp_generador, vpp_total, duracion_electrica_us, vpp_ruido,
-    detectada (hay señal acústica sobre el ruido), valido, motivo y los índices i0, i1 (burst eléctrico),
+    detectada (hay señal acústica sobre el ruido), solape (el burst eléctrico se pisa con la llegada acústica), valido, motivo y los índices i0, i1 (burst eléctrico),
     i_ac (fin de la zona descartada) e i_on, i_off (tramo acústico donde se mide).
     """
     n = len(acustico)
@@ -66,7 +66,7 @@ def separar_electrico_acustico(t, acustico, gen, freq_khz,
     periodo_n = 1.0 / (freq_khz * 1e3 * dt)          # muestras por periodo
 
     res = {"vpp_acustico": np.nan, "vpp_generador": float(np.ptp(gen)), "vpp_total": float(np.ptp(acustico)),
-           "duracion_electrica_us": np.nan, "vpp_ruido": np.nan, "detectada": False, "valido": False,
+           "duracion_electrica_us": np.nan, "vpp_ruido": np.nan, "detectada": False, "solape": False, "valido": False,
            "motivo": "", "i0": None, "i1": None, "i_ac": None, "i_on": None, "i_off": None}
 
     g = gen - np.median(gen)
@@ -117,14 +117,57 @@ def separar_electrico_acustico(t, acustico, gen, freq_khz,
     res["vpp_acustico"] = float(np.ptp(tramo[j0:j1 + 1]))
     res["i_on"], res["i_off"] = i_ac + j0, i_ac + j1
     res["detectada"] = True
+    # Si la señal acústica ya estaba en marcha al terminar la zona descartada, el burst eléctrico se
+    # solapa con la llegada acústica: se ha perdido el principio y el Vpp no es fiable.
+    res["solape"] = j0 == 0
     return res
 
 
-def analizar_barrido(freqs, t, acustico, gen, saturado=None,
+def saturado_en_tramo(acustico, resultados, min_repeticiones=20):
+    """True en las frecuencias cuyo TRAMO ACÚSTICO toca un nivel donde el ADC recorta.
+
+    Los picos eléctricos suelen recortarse y no importan: se descartan. Solo cuenta si se recorta
+    lo que se mide. El nivel de recorte se reconoce porque el máximo (o mínimo) global de todo el
+    barrido se repite muchas veces exactamente (un valor real no se repite así).
+    """
+    hi, lo = float(acustico.max()), float(acustico.min())
+    techo = hi if (acustico >= hi - 1e-4).sum() >= min_repeticiones else None
+    suelo = lo if (acustico <= lo + 1e-4).sum() >= min_repeticiones else None
+    sat = np.zeros(len(resultados), dtype=int)
+    for i, r in enumerate(resultados):
+        if r["i_on"] is None:
+            continue
+        tramo = acustico[i][r["i_on"]:r["i_off"] + 1]
+        sat[i] = int((techo is not None and tramo.max() >= techo - 1e-4) or
+                     (suelo is not None and tramo.min() <= suelo + 1e-4))
+    return sat
+
+
+def marcar_solape(t, freqs, resultados):
+    """Marca las frecuencias donde la zona descartada (burst eléctrico + guarda) alcanza la llegada acústica.
+
+    El tiempo de llegada es el mismo a todas las frecuencias (es la distancia / velocidad del sonido), así que
+    se estima a partir de las frecuencias donde la separación es clara (la señal acústica empieza más de un
+    periodo después de la zona descartada) y se compara con el final de la zona descartada de cada frecuencia.
+    """
+    dt = float(t[1] - t[0])
+    claros = [t[r["i_on"]] for r, f in zip(resultados, freqs)
+              if r["detectada"] and (r["i_on"] - r["i_ac"]) * dt * f * 1e3 >= 1.0]
+    if len(claros) < 5:
+        return None
+    t_llegada = float(np.median(claros))
+    for r, f in zip(resultados, freqs):
+        if r["i_ac"] is not None and r["detectada"]:
+            r["solape"] = bool(r["solape"] or t[min(r["i_ac"], len(t) - 1)] >= t_llegada - 0.5 / (f * 1e3))
+    return t_llegada
+
+
+def analizar_barrido(freqs, t, acustico, gen,
                      umbral=UMBRAL_BURST, guarda_ciclos=GUARDA_CICLOS):
     """Aplica la separación a todas las frecuencias. Devuelve (tabla: dict de arrays, lista de resultados)."""
     resultados = [separar_electrico_acustico(t, acustico[i], gen[i], freqs[i], umbral, guarda_ciclos)
                   for i in range(len(freqs))]
+    marcar_solape(t, freqs, resultados)
     vpp_ac = np.array([r["vpp_acustico"] for r in resultados])
     vpp_gen = np.array([r["vpp_generador"] for r in resultados])
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -138,7 +181,8 @@ def analizar_barrido(freqs, t, acustico, gen, saturado=None,
         "duracion_electrica_us": np.array([r["duracion_electrica_us"] for r in resultados]),
         "vpp_ruido_V": np.array([r["vpp_ruido"] for r in resultados]),
         "detectada": np.array([int(r["detectada"]) for r in resultados]),
-        "saturado": np.zeros(len(freqs), dtype=int) if saturado is None else np.asarray(saturado, dtype=int),
+        "solape": np.array([int(r["solape"]) for r in resultados]),
+        "saturado": saturado_en_tramo(acustico, resultados),
         "valido": np.array([int(r["valido"]) for r in resultados]),
     }
     return tabla, resultados
@@ -170,8 +214,8 @@ def leer_tabla_csv(ruta_csv):
     with open(ruta_csv, "r", encoding="utf-8") as f:
         for fila in csv.DictReader(f):
             for c in COLUMNAS:
-                v = fila[c]
-                cols[c].append(float(v) if v != "" else np.nan)
+                v = fila.get(c, "")
+                cols[c].append(float(v) if v != "" else (0.0 if c in ("solape", "saturado") else np.nan))
     return {c: np.array(v) for c, v in cols.items()}
 
 
@@ -196,15 +240,28 @@ def graficar(tabla, ruta_csv):
     import matplotlib.pyplot as plt
 
     f = tabla["frecuencia_kHz"]
-    vpp_mv = tabla["vpp_acustico_V"] * 1000
+    en_voltios = np.nanmax(tabla["vpp_acustico_V"]) >= 1.0       # mV si la señal es pequeña, V si es grande
+    escala, unidad = (1.0, "V") if en_voltios else (1000.0, "mV")
+    vpp = tabla["vpp_acustico_V"] * escala
+    fiable = tabla["solape"] == 0
     fig, ax = plt.subplots(figsize=(10, 6))
 
     color_ac = "tab:blue"
     ax.set_xlabel("Frecuencia (kHz)")
-    ax.set_ylabel("Vpp acústico (mV)", color=color_ac)
-    l1, = ax.plot(f, vpp_mv, color=color_ac, label="Vpp acústico")
+    ax.set_ylabel(f"Vpp acústico ({unidad})", color=color_ac)
+    l1, = ax.plot(f, vpp, color=color_ac, label="Vpp acústico")
     ax.tick_params(axis="y", labelcolor=color_ac)
     ax.grid(True, which="major", linestyle="--", linewidth=0.5, alpha=0.4)
+
+    # Frecuencias donde el burst eléctrico se pisa con la llegada acústica: el valor no es fiable
+    if (~fiable).any():
+        corte = f[~fiable].max()
+        ax.axvspan(f.min(), corte, color="gray", alpha=0.15)
+        ax.text(f.min(), ax.get_ylim()[1], " burst eléctrico solapado\n con la señal acústica: no fiable",
+                va="top", fontsize=8, color="dimgray")
+    if tabla["saturado"].any():
+        s_ = tabla["saturado"] == 1
+        ax.plot(f[s_], vpp[s_], "r.", markersize=4, label="tramo acústico recortado")
 
     ax2 = ax.twinx()
     color_gen = "tab:red"
@@ -213,12 +270,14 @@ def graficar(tabla, ruta_csv):
     ax2.tick_params(axis="y", labelcolor=color_gen)
     ax2.set_ylim(0, float(np.nanmax(tabla["vpp_generador_V"])) * 1.2)   # desde 0: si es plano, se ve plano
 
-    for fp, vp in encontrar_picos(vpp_mv, f):
+    f_ok, v_ok = f[fiable], vpp[fiable]
+    for fp, vp in encontrar_picos(v_ok, f_ok):
         ax.axvline(fp, color=color_ac, linestyle=":", alpha=0.8)
         ax.annotate(f"{fp:.1f} kHz", xy=(fp, vp), xytext=(5, 5), textcoords="offset points",
                     color=color_ac, fontsize=8)
 
-    ax.legend([l1, l2], [l1.get_label(), l2.get_label()], loc="upper right")
+    handles, etiquetas = ax.get_legend_handles_labels()
+    ax.legend(handles + [l2], etiquetas + [l2.get_label()], loc="upper right")
     fig.tight_layout()
 
     carpeta = os.path.join(os.path.dirname(ruta_csv) or ".", "graficas")
@@ -270,10 +329,10 @@ def graficar_onda_ejemplo(t, acustico, gen, freqs, tabla, resultados, ruta_csv):
 # ============================================================
 #   PROCESAR UN BARRIDO COMPLETO
 # ============================================================
-def procesar_barrido(freqs, t, acustico, gen, saturado, ruta_csv,
+def procesar_barrido(freqs, t, acustico, gen, ruta_csv,
                      umbral=UMBRAL_BURST, guarda_ciclos=GUARDA_CICLOS):
     """Tabla + CSV + gráficas a partir de las formas de onda. Lo usa también barrido_acustico.py."""
-    tabla, resultados = analizar_barrido(freqs, t, acustico, gen, saturado, umbral, guarda_ciclos)
+    tabla, resultados = analizar_barrido(freqs, t, acustico, gen, umbral, guarda_ciclos)
     guardar_tabla_csv(tabla, ruta_csv)
 
     n_ok = int(tabla["valido"].sum())
@@ -285,6 +344,14 @@ def procesar_barrido(freqs, t, acustico, gen, saturado, ruta_csv,
     if n_ok:
         print(f"   {int(tabla['detectada'].sum())}/{len(freqs)} con señal acústica sobre el ruido "
               f"(el resto da el suelo de ruido)")
+        n_sol, n_sat = int(tabla["solape"].sum()), int(tabla["saturado"].sum())
+        if n_sol:
+            f_sol = tabla["frecuencia_kHz"][tabla["solape"] == 1]
+            print(f"   ⚠️  {n_sol} frecuencias ({f_sol.min():.0f}-{f_sol.max():.0f} kHz) con el burst eléctrico solapado "
+                  f"con la llegada acústica: no son fiables (solo se mide bien por encima de {f_sol.max():.0f} kHz; "
+                  f"para bajar, usa menos ciclos en el burst o más distancia)")
+        if n_sat:
+            print(f"   ⚠️  {n_sat} frecuencias con el tramo ACÚSTICO recortado por el osciloscopio: sube V/div")
         dur = tabla["duracion_electrica_us"][tabla["valido"] == 1]
         print(f"   Duración del tramo eléctrico: {np.nanmin(dur):.1f} - {np.nanmax(dur):.1f} µs")
 
@@ -300,7 +367,7 @@ def procesar_npz(ruta_npz, umbral=UMBRAL_BURST, guarda_ciclos=GUARDA_CICLOS):
     ch_gen = meta.get("canal_generador", 1)
     ruta_csv = ruta_npz.replace("_waveforms.npz", ".csv")
     return procesar_barrido(d["freq_kHz"], d["time"], d[f"ch{ch_ac}"], d[f"ch{ch_gen}"],
-                            d["saturado"], ruta_csv, umbral, guarda_ciclos)
+                            ruta_csv, umbral, guarda_ciclos)
 
 
 # ============================================================

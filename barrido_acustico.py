@@ -35,7 +35,7 @@ Contenido del .npz (mismo criterio que el scanner tank):
     freq_kHz   (N,)      frecuencia de cada punto
     time       (M,)      eje de tiempos en s (igual para todos los puntos)
     ch1, ch2   (N, M)    tensión en V, float32
-    saturado   (N,)      True si algún canal tocó el fondo de escala del ADC
+    saturado   (N,)      True si el tramo acústico llegó al fondo de escala del ADC (señal recortada)
     meta       JSON      ajustes del osciloscopio y del barrido
 
 IMPORTANTE: durante el barrido NO se debe tocar la escala vertical, la base de
@@ -175,7 +175,8 @@ class ScopeWaveform(TektronixScope):
         """UNA adquisición y luego la transferencia de cada canal desde ese mismo registro.
 
         Espera a que termine la secuencia (ACQuire:STATE?) en lugar de dormir un tiempo fijo; si el
-        osciloscopio no dispara lanza TimeoutError. Devuelve ({canal: voltios}, saturado).
+        osciloscopio no dispara lanza TimeoutError. Devuelve ({canal: voltios}, {canal: máscara de
+        muestras recortadas por el ADC}).
         """
         if timeout is None:
             timeout = 10.0 + 0.5 * max(1, promedios)
@@ -196,7 +197,7 @@ class ScopeWaveform(TektronixScope):
                     raise TimeoutError(
                         f"El osciloscopio no terminó la adquisición en {timeout:.0f} s "
                         f"(¿sin trigger? revisa fuente, nivel y modo del trigger)")
-            volt, saturado = {}, False
+            volt, recorte = {}, {}
             for canal in canales:
                 self._write(f'DATa:SOUrce CH{canal}')
                 self._write('DATa:ENCdg RIBinary')
@@ -209,12 +210,12 @@ class ScopeWaveform(TektronixScope):
                                        f"{len(crudo)} puntos de {self.ventana['n']}")
                 esc = self.escalado[canal]
                 volt[canal] = ((crudo - esc['yoff']) * esc['ymult'] + esc['yzero']).astype(np.float32)
-                saturado = saturado or bool(np.abs(crudo).max() >= self.SATURACION_ADC)
+                recorte[canal] = np.abs(crudo) >= self.SATURACION_ADC
         finally:
             # Dejar el osciloscopio en marcha libre para que el panel siga funcionando
             self._write('ACQuire:STOPAfter RUNSTop')
             self._write('ACQuire:STATE RUN')
-        return volt, saturado
+        return volt, recorte
 
     def ajustes(self) -> dict:
         """Ajustes del panel que quedan registrados en el .npz."""
@@ -386,7 +387,7 @@ class ScopeSim(ScopeWaveform):
         ruido = lambda s: s * self.rng.standard_normal(t.size)
         volt = {2: (5.2 * burst + ruido(0.002)).astype(np.float32),
                 1: (0.075 * burst + self.amp_acustica() / 2 * (llegada + 1.5 * eco) + ruido(0.002)).astype(np.float32)}
-        return {c: volt[c] for c in canales}, False
+        return {c: volt[c] for c in canales}, {c: np.zeros(t.size, dtype=bool) for c in canales}
 
     def ajustes(self): return {'idn': 'SIMULADO'}
 
@@ -455,16 +456,13 @@ def prechequeo(scope, gen, canal_acustico: int, canal_gen: int, freq_min_khz: fl
                     print(f"  ⚠️  A {freq_min_khz:.0f} kHz el burst ({dur_max_us:.1f} µs) casi llena la ventana "
                           f"({span_us:.1f} µs): no cabrá la señal acústica. Amplía la base de tiempos, "
                           f"sube la frecuencia inicial o baja los ciclos del burst.")
-            volt, sat = scope.capturar((canal_acustico, canal_gen))
+            volt, recorte = scope.capturar((canal_acustico, canal_gen))
             for ch, nombre in ((canal_acustico, "acústico"), (canal_gen, "generador")):
                 vpp = float(np.ptp(volt[ch]))
                 print(f"  CH{ch} ({nombre}): Vpp = {vpp:.4f} V")
                 if vpp < 0.005:
                     print(f"  ⚠️  CH{ch} parece no tener señal")
                     todo_bien = False
-            if sat:
-                print("  ⚠️  Señal recortada (saturada): sube la escala V/div")
-                todo_bien = False
             guardar_captura_prueba(t, volt, canal_acustico, canal_gen)
             if t[0] > 0:
                 print(f"  ⚠️  El registro empieza en +{t[0] * 1e6:.1f} µs DESPUÉS del trigger: el inicio del burst del "
@@ -472,6 +470,12 @@ def prechequeo(scope, gen, canal_acustico: int, canal_gen: int, freq_min_khz: fl
                       f"del osciloscopio para que el registro incluya el trigger.")
             freq_khz = gen.get_frequency_hz() / 1000
             r = separar_electrico_acustico(t, volt[canal_acustico], volt[canal_gen], freq_khz)
+            if r["valido"] and recorte[canal_acustico][r["i_on"]:r["i_off"] + 1].any():
+                print("  ⚠️  El tramo ACÚSTICO llega al límite del ADC (señal recortada): sube V/div o baja "
+                      "la posición vertical de ese canal.")
+                todo_bien = False
+            if r["valido"] and r["solape"]:
+                print("  ⚠️  A esta frecuencia el burst eléctrico se solapa con la llegada acústica.")
             if r["valido"]:
                 print(f"  Burst eléctrico: {r['duracion_electrica_us']:.1f} µs -> Vpp acústico "
                       f"(tras descartarlo) = {r['vpp_acustico'] * 1000:.2f} mV a {freq_khz:.0f} kHz")
@@ -519,18 +523,20 @@ def barrido_acustico(scope, gen, canal_acustico: int, canal_gen: int,
             gen.set_frequency_khz(freq)
             time.sleep(segundos_estabilizacion)
 
-            volt, sat = scope.capturar(canales, promedios)
+            volt, recorte = scope.capturar(canales, promedios)
             freqs[i] = round(freq, 3)
             for c in canales:
                 ondas[c][i] = volt[c]
-            saturado[i] = sat
             hechos = i + 1
 
             r = separar_electrico_acustico(tiempo, volt[canal_acustico], volt[canal_gen], freq)
+            sat = bool(r["valido"] and recorte[canal_acustico][r["i_on"]:r["i_off"] + 1].any())
+            saturado[i] = sat
             ac = f"{r['vpp_acustico'] * 1000:.2f} mV" if r["valido"] else f"no válido ({r['motivo']})"
             print(f"[{i + 1}/{total}] {freq:.2f} kHz -> Vpp acústico (CH{canal_acustico}) = {ac}, "
                   f"Vpp generador (CH{canal_gen}) = {r['vpp_generador']:.3f} V"
-                  + ("  ⚠️ SATURADA" if sat else ""))
+                  + ("  ⚠️ ACÚSTICO RECORTADO" if sat else "")
+                  + ("  (solape)" if r["solape"] else ""))
     except KeyboardInterrupt:
         print(f"\n⏹️  Barrido interrumpido en el punto {hechos}/{total}; se guardan los puntos medidos.")
 
@@ -554,7 +560,7 @@ def guardar_resultados(base: str, freqs, tiempo, ondas, saturado, meta: dict, ca
 
     # Tabla por frecuencia (Vpp acústico, Vpp generador, ...) y gráficas
     if canal_acustico in ondas and canal_gen in ondas:
-        procesar_barrido(freqs, tiempo, ondas[canal_acustico], ondas[canal_gen], saturado, f"{base}.csv")
+        procesar_barrido(freqs, tiempo, ondas[canal_acustico], ondas[canal_gen], f"{base}.csv")
     else:
         print("⚠️  No se guardaron los dos canales: no se puede calcular la tabla acústica.")
 
