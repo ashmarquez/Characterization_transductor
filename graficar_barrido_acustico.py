@@ -125,12 +125,22 @@ def separar_electrico_acustico(t, acustico, gen, freq_khz,
     return res
 
 
-def saturado_en_tramo(acustico, resultados, min_repeticiones=20):
-    """True en las frecuencias cuyo TRAMO ACÚSTICO toca un nivel donde el ADC recorta.
+def racha_maxima(mascara):
+    """Longitud de la racha más larga de True seguidos."""
+    if not mascara.any():
+        return 0
+    cambios = np.flatnonzero(np.diff(np.concatenate(([0], mascara.astype(int), [0]))))
+    return int((cambios[1::2] - cambios[0::2]).max())
 
-    Los picos eléctricos suelen recortarse y no importan: se descartan. Solo cuenta si se recorta
-    lo que se mide. El nivel de recorte se reconoce porque el máximo (o mínimo) global de todo el
-    barrido se repite muchas veces exactamente (un valor real no se repite así).
+
+def saturado_en_tramo(acustico, resultados, freqs, dt, min_repeticiones=20):
+    """1 en las frecuencias cuyo TRAMO ACÚSTICO está realmente recortado por el ADC del osciloscopio.
+
+    Un recorte real deja la cima (o el fondo) PLANA: varias muestras seguidas en el mismo valor. Un pico
+    normal, aunque su valor máximo se repita entre frecuencias por la cuantización del osciloscopio, toca ese
+    valor en 1-2 muestras y tiene muestras distintas a ambos lados. Por eso se exige una racha plana de al menos
+    max(4, 10 % del periodo) muestras en el nivel de recorte (techo/suelo = extremo global muy repetido).
+    Los picos eléctricos suelen recortarse y no importan: se descartan.
     """
     hi, lo = float(acustico.max()), float(acustico.min())
     techo = hi if (acustico >= hi - 1e-4).sum() >= min_repeticiones else None
@@ -140,8 +150,11 @@ def saturado_en_tramo(acustico, resultados, min_repeticiones=20):
         if r["i_on"] is None:
             continue
         tramo = acustico[i][r["i_on"]:r["i_off"] + 1]
-        sat[i] = int((techo is not None and tramo.max() >= techo - 1e-4) or
-                     (suelo is not None and tramo.min() <= suelo + 1e-4))
+        minimo_plano = max(4, int(round(0.10 / (freqs[i] * 1e3 * dt))))
+        for nivel, mascara in ((techo, None if techo is None else tramo >= techo - 1e-4),
+                               (suelo, None if suelo is None else tramo <= suelo + 1e-4)):
+            if mascara is not None and racha_maxima(mascara) >= minimo_plano:
+                sat[i] = 1
     return sat
 
 
@@ -184,7 +197,7 @@ def analizar_barrido(freqs, t, acustico, gen,
         "vpp_ruido_V": np.array([r["vpp_ruido"] for r in resultados]),
         "detectada": np.array([int(r["detectada"]) for r in resultados]),
         "solape": np.array([int(r["solape"]) for r in resultados]),
-        "saturado": saturado_en_tramo(acustico, resultados),
+        "saturado": saturado_en_tramo(acustico, resultados, freqs, float(t[1] - t[0])),
         "valido": np.array([int(r["valido"]) for r in resultados]),
     }
     return tabla, resultados
