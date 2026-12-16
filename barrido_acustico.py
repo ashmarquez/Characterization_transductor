@@ -55,6 +55,7 @@ import glob
 import json
 import os
 import re
+import signal
 import sys
 import time
 from datetime import datetime
@@ -568,7 +569,17 @@ def guardar_resultados(base: str, freqs, tiempo, ondas, saturado, meta: dict, ca
 # ============================================================
 #   MAIN
 # ============================================================
+def _parar_con_ctrl_z(signum, frame):
+    """Ctrl+Z (SIGTSTP) para el barrido igual que Ctrl+C, en vez de suspenderlo.
+
+    Un proceso suspendido sigue teniendo los equipos abiertos y bloquea el siguiente barrido.
+    """
+    raise KeyboardInterrupt
+
+
 if __name__ == "__main__":
+    if hasattr(signal, "SIGTSTP"):
+        signal.signal(signal.SIGTSTP, _parar_con_ctrl_z)
     SIMULAR = "--sim" in sys.argv
 
     # Puertos: "auto" busca por *IDN? (el orden usbtmc0/usbtmc1 cambia entre sesiones)
