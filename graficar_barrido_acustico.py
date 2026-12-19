@@ -285,7 +285,7 @@ def meseta_del_maximo(vpp, fiable, i_max):
     return extender(-1), extender(+1)
 
 
-def graficar(tabla, ruta_csv):
+def graficar(tabla, ruta_csv, titulo=""):
     """Vpp acústico frente a la frecuencia, con el máximo marcado (frecuencia y valor)."""
     import matplotlib
     matplotlib.use("Agg")
@@ -342,6 +342,8 @@ def graficar(tabla, ruta_csv):
                 label=f"Máximo: {vpp[i]:.2f} {unidad} a {f[i]:.0f} kHz")
         print(f"   Máximo: {vpp[i]:.2f} {unidad} a {f[i]:.0f} kHz; meseta {f_lo:.0f}-{f_hi:.0f} kHz "
               f"({v_lo:.2f}-{vpp[i]:.2f} {unidad})")
+    if titulo:
+        ax.set_title(titulo)
     ax.legend(loc="lower right", fontsize=9)
     fig.tight_layout()
 
@@ -395,7 +397,7 @@ def graficar_onda_ejemplo(t, acustico, gen, freqs, tabla, resultados, ruta_csv):
 #   PROCESAR UN BARRIDO COMPLETO
 # ============================================================
 def procesar_barrido(freqs, t, acustico, gen, ruta_csv,
-                     umbral=UMBRAL_BURST, guarda_ciclos=GUARDA_CICLOS):
+                     umbral=UMBRAL_BURST, guarda_ciclos=GUARDA_CICLOS, titulo=""):
     """Tabla + CSV + gráficas a partir de las formas de onda. Lo usa también barrido_acustico.py."""
     tabla, resultados = analizar_barrido(freqs, t, acustico, gen, umbral, guarda_ciclos)
     guardar_tabla_csv(tabla, ruta_csv)
@@ -423,19 +425,19 @@ def procesar_barrido(freqs, t, acustico, gen, ruta_csv,
         dur = tabla["duracion_electrica_us"][tabla["valido"] == 1]
         print(f"   Duración del tramo eléctrico: {np.nanmin(dur):.1f} - {np.nanmax(dur):.1f} µs")
 
-    graficar(tabla, ruta_csv)
+    graficar(tabla, ruta_csv, titulo)
     graficar_onda_ejemplo(t, acustico, gen, freqs, tabla, resultados, ruta_csv)
     return tabla
 
 
-def procesar_npz(ruta_npz, umbral=UMBRAL_BURST, guarda_ciclos=GUARDA_CICLOS):
+def procesar_npz(ruta_npz, umbral=UMBRAL_BURST, guarda_ciclos=GUARDA_CICLOS, titulo=""):
     d = np.load(ruta_npz)
     meta = json.loads(str(d["meta"])) if "meta" in d.files else {}
     ch_ac = meta.get("canal_acustico", 2)
     ch_gen = meta.get("canal_generador", 1)
     ruta_csv = ruta_npz.replace("_waveforms.npz", ".csv")
     return procesar_barrido(d["freq_kHz"], d["time"], d[f"ch{ch_ac}"], d[f"ch{ch_gen}"],
-                            ruta_csv, umbral, guarda_ciclos)
+                            ruta_csv, umbral, guarda_ciclos, titulo)
 
 
 # ============================================================
@@ -467,11 +469,12 @@ if __name__ == "__main__":
     seguir = True
     while seguir:
         ruta = elegir_archivo()
+        titulo = input("Título de la gráfica (Enter para dejarla sin título) > ").strip()
         try:
             if ruta.endswith(".npz"):
-                procesar_npz(ruta)
+                procesar_npz(ruta, titulo=titulo)
             else:
-                graficar(leer_tabla_csv(ruta), ruta)
+                graficar(leer_tabla_csv(ruta), ruta, titulo)
         except (OSError, KeyError, ValueError) as e:
             print(f"❌ No se pudo procesar {ruta}: {e}")
         if input("¿Deseas procesar otro archivo? (s/n): ").strip().lower().startswith("n"):
