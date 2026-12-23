@@ -277,11 +277,11 @@ def guardar_csv(datos, ruta_salida: str = None):
 # ============================================================
 if __name__ == "__main__":
     # Ajusta estos puertos según tu sistema (revisa con: ls /dev/usbtmc*)
-    PUERTO_OSCILOSCOPIO = "/dev/usbtmc0"
-    PUERTO_GENERADOR = "/dev/usbtmc1"
+    PUERTO_OSCILOSCOPIO = "/dev/usbtmc1"
+    PUERTO_GENERADOR = "/dev/usbtmc0"
 
     CANAL_GENERADOR_SALIDA = 1   # canal físico del AFG1022 que estás usando
-    CANAL_SCOPE_GEN = 1          # canal del osciloscopio conectado a la salida del generador
+    CANAL_SCOPE_GEN = 1      # canal del osciloscopio conectado a la salida del generador
     CANAL_SCOPE_MEDIDA = 2       # canal del osciloscopio conectado a la caída en la resistencia
 
     FREQ_INICIO_KHZ =100

@@ -73,8 +73,10 @@ def calcular_impedancia(vpp_gen, vpp_med, resistencia):
     else:
         return float("nan")
 
-def graficar(frecuencias, desfase, impedancia, ruta_csv: str):
+def graficar(frecuencias, desfase, impedancia, ruta_csv: str, titulo: str = ""):
     fig, ax_imp = plt.subplots(figsize=(10, 6))
+    if titulo:
+        ax_imp.set_title(titulo)
 
     # --- IMPEDANCIA ---
     impedancias_kohm = [z / 1000 for z in impedancia]
@@ -229,7 +231,8 @@ if __name__ == "__main__":
         except KeyError as e:
             print(f"❌ El CSV no tiene la columna esperada: {e}")
         else:
-            graficar(frecuencias, desfase, impedancia, ruta_csv)
+            titulo = input("Título de la gráfica (Enter para dejarla sin título) > ").strip()
+            graficar(frecuencias, desfase, impedancia, ruta_csv, titulo)
 
         respuesta = input("¿Deseas graficar otro archivo? (s/n): ").strip().lower()
         if respuesta.startswith("n"):
